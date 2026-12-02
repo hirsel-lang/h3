@@ -183,10 +183,10 @@ fn named(t: Table, is_static: bool, index: u64) -> Result[Field, QpackError] {
         push_static_value(index, mut value)
         return Ok(Field(name: take name, value: take value))
     }
-    let Some(i) = table_index(t, index) else {
+    let Some(entry) = table_entry(t, index) else {
         return Error(Decompression)
     }
-    Ok(clone(t.entries[i]))
+    Ok(clone(entry))
 }
 
 fn copy_name(t: Table, is_static: bool, index: u64) -> Result[Bytes, QpackError] {
@@ -198,10 +198,10 @@ fn copy_name(t: Table, is_static: bool, index: u64) -> Result[Bytes, QpackError]
         push_static_name(index, mut name)
         return Ok(take name)
     }
-    let Some(i) = table_index(t, index) else {
+    let Some(entry) = table_entry(t, index) else {
         return Error(Decompression)
     }
-    Ok(clone(t.entries[i].name))
+    Ok(clone(entry.name))
 }
 
 fn dynamic_ref(base: u64, index: u64, required: u64, post: bool) -> Result[u64,
@@ -276,44 +276,6 @@ fn decode_fields(t: Table, input: Bytes, at: u64, end: u64, max_size: u64, requi
 pub fn decode_section(input: Bytes, at: u64, end: u64, max_size: u64, mut fields: List[Field]) ->
     Result[(), QpackError] {
     let t = table(0)
-    let (required, base, start) = field_prefix(t, input, at, end)?
+    let (required, base, start) = field_prefix(t, input, at, end, None)?
     decode_fields(t, input, start, end, max_size, required, base, mut fields)
-}
-
-/// Consume the complete instructions of the peer's encoder stream in input[at..end); returns
-/// the bytes consumed. Only Set Dynamic Table Capacity 0 (0x20) is accepted: a larger
-/// capacity exceeds our limit of 0 and every other instruction needs a table
-/// (RFC 9204 §4.3.1, §3.2.2), so either is EncoderStream.
-pub fn read_encoder_stream(input: Bytes, at: u64, end: u64) -> Result[u64, QpackError] noalloc {
-    if at > end || end > list.len(input) {
-        return Error(EncoderStream)
-    }
-    for i in at .. end {
-        if input[i] != 0x20 {
-            return Error(EncoderStream)
-        }
-    }
-    Ok(end - at)
-}
-
-/// Consume the complete instructions of the peer's decoder stream; returns the bytes consumed.
-/// Stream Cancellation is accepted. A Section Acknowledgment or Insert Count Increment refers
-/// to dynamic state we never create, so either is DecoderStream (RFC 9204 §4.4).
-pub fn read_decoder_stream(input: Bytes, at: u64, end: u64) -> Result[u64, QpackError] noalloc {
-    if at > end || end > list.len(input) {
-        return Error(DecoderStream)
-    }
-    let mut i = at
-    while i < end {
-        if input[i] & 0xc0 != 0x40 {
-            return Error(DecoderStream)
-        }
-        let start = i
-        match field_coding.read_prefixed(input, mut i, end, 6) {
-            Ok(Some(_)) => (),
-            Ok(None) => return Ok(start - at),
-            Error(_) => return Error(DecoderStream),
-        }
-    }
-    Ok(i - at)
 }

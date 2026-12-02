@@ -26,10 +26,11 @@ A server advertises and accepts Extended CONNECT only when
 The caller supplies limits through `h3.Limits`. The defaults allow 32 KiB of
 decoded fields, 64 KiB of encoded fields, 1 KiB of SETTINGS, 256 bytes per
 PRIORITY_UPDATE, 100 early priority updates, and 256 KiB of pending frame
-prefixes. QPACK advertises a zero-capacity table and zero blocked streams.
-To opt in, set the advertised capacity and blocked-stream limit explicitly.
-The maximum table capacity defaults to 4,096 bytes. The encoder tracks at
-most 128 unacknowledged dynamic sections by default.
+prefixes. QPACK advertises a 4,096-byte dynamic table and allows up to 128
+blocked streams by default. Set `qpack_max_table_capacity` and
+`qpack_blocked_streams` to zero to advertise static-only decoding. The
+encoder honors the peer's SETTINGS and defaults to a 4,096-byte local
+capacity limit and 128 unacknowledged dynamic sections.
 
 Run the package laws with `hirsel test . --locked`. The
 [header-byte benchmark](bench/README.md) runs separately.

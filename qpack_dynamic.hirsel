@@ -1,8 +1,10 @@
-/// Default upper bound for a caller who opts in to a dynamic table.
+/// Default dynamic table capacity advertised by HTTP/3.
 pub const DEFAULT_DYNAMIC_CAP: u64 = 4096
 
 type Table {
-    entries: List[Field],
+    entries: List[Option[Field]],
+    head: u64,
+    len: u64,
     capacity: u64,
     max_capacity: u64,
     used: u64,
@@ -10,25 +12,27 @@ type Table {
 }
 
 fn table(max_capacity: u64) -> Table noalloc {
-    Table(entries: list.new(), capacity: 0, max_capacity: max_capacity, used: 0, inserts: 0)
+    Table(entries: list.new(), head: 0, len: 0, capacity: 0, max_capacity: max_capacity, used: 0,
+        inserts: 0)
 }
 
-fn table_index(t: Table, absolute: u64) -> Option[u64] noalloc {
-    let first = t.inserts - list.len(t.entries)
+fn table_entry(t: Table, absolute: u64) -> Option[View[Field]] in t noalloc {
+    let first = t.inserts - t.len
     if absolute < first || absolute >= t.inserts {
         return None
     }
-    Some(absolute - first)
+    if let Some(entry) = t.entries[(t.head + absolute - first) % list.len(t.entries)] {
+        return Some(entry)
+    }
+    None
 }
 
 fn evict(mut t: Table, target: u64) noalloc {
-    let mut n = 0u64
     while t.used > target {
-        t.used -= field_size(t.entries[n])
-        n += 1
-    }
-    for _ in 0u64 .. n {
-        let _ = list.remove(mut t.entries, 0)
+        let oldest = option.unwrap(replace(mut t.entries[t.head], None))
+        t.used -= field_size(oldest)
+        t.head = (t.head + 1) % list.len(t.entries)
+        t.len -= 1
     }
 }
 
@@ -38,7 +42,22 @@ fn insert(mut t: Table, take f: Field) -> Result[(), QpackError] {
         return Error(EncoderStream)
     }
     evict(mut t, t.capacity - size)
-    list.push(mut t.entries, take f)
+    if t.len == list.len(t.entries) {
+        let slots = order.max(4u64, 2 * t.len)
+        let mut grown: List[Option[Field]] = list.with_capacity(slots)
+        for i in 0u64 .. t.len {
+            let at = (t.head + i) % t.len
+            list.push(mut grown, replace(mut t.entries[at], None))
+        }
+        for _ in t.len .. slots {
+            list.push(mut grown, None)
+        }
+        t.entries = take grown
+        t.head = 0
+    }
+    let tail = (t.head + t.len) % list.len(t.entries)
+    t.entries[tail] = Some(take f)
+    t.len += 1
     t.used += size
     t.inserts += 1
     Ok(())
@@ -68,13 +87,25 @@ fn required_count(t: Table, encoded: u64) -> Result[u64, QpackError] noalloc {
     Ok(required)
 }
 
-fn field_prefix(t: Table, input: Bytes, at: u64, end: u64) -> Result[(u64, u64, u64),
-    QpackError] noalloc {
+fn encoded_count(required: u64, max_capacity: u64) -> u64 noalloc {
+    if required == 0 {
+        return 0
+    }
+    required % (2 * (max_capacity / FIELD_OVERHEAD)) + 1
+}
+
+fn field_prefix(t: Table, input: Bytes, at: u64, end: u64, pending: Option[u64]) -> Result[(u64,
+    u64, u64), QpackError] noalloc {
     if at > end || end > list.len(input) {
         return Error(Decompression)
     }
     let mut i = at
-    let required = required_count(t, need(field_coding.read_prefixed(input, mut i, end, 8))?)?
+    let encoded = need(field_coding.read_prefixed(input, mut i, end, 8))?
+    let required = match pending {
+        Some(required) if encoded == encoded_count(required, t.max_capacity) => required,
+        Some(_) => return Error(Decompression),
+        None => required_count(t, encoded)?,
+    }
     if i == end {
         return Error(Decompression)
     }
@@ -125,13 +156,13 @@ fn blocked_index(d: Decoder, stream: u64) -> Option[u64] noalloc {
 pub fn decode(mut d: Decoder, stream: u64, input: Bytes, max_size: u64, mut fields: List[Field],
     mut feedback: Bytes) -> Result[Section, QpackError] {
     let pending = blocked_index(d, stream)
-    let (required, base, start) = field_prefix(d.table, input, 0, list.len(input))?
+    let known = match pending {
+        Some(k) => Some(d.blocked[k].1),
+        None => None,
+    }
+    let (required, base, start) = field_prefix(d.table, input, 0, list.len(input), known)?
     if required > d.table.inserts {
-        if let Some(k) = pending {
-            if d.blocked[k].1 != required {
-                return Error(Decompression)
-            }
-        } else {
+        if pending == None {
             if list.len(d.blocked) >= d.blocked_limit {
                 return Error(Decompression)
             }
@@ -184,7 +215,7 @@ fn insert_string(input: Bytes, mut i: u64, end: u64, bits: u64, h: u8, max: u64,
 }
 
 fn relative(t: Table, index: u64) -> Result[u64, QpackError] noalloc {
-    if index >= list.len(t.entries) {
+    if index >= t.len {
         return Error(EncoderStream)
     }
     Ok(t.inserts - index - 1)
@@ -214,8 +245,7 @@ pub fn receive_encoder(mut d: Decoder, input: Bytes) -> Result[u64, QpackError] 
                 return Ok(at)
             }
             let absolute = relative(d.table, index)?
-            let i_entry = option.unwrap(table_index(d.table, absolute))
-            let f: Field = clone(d.table.entries[i_entry])
+            let f = named(d.table, false, absolute) ?=> |_| EncoderStream
             insert(mut d.table, take f)?
             at = i
             continue
@@ -262,13 +292,19 @@ pub fn insert_count_increment(n: u64, mut feedback: Bytes) {
     field_coding.write_prefixed(n, 6, 0, mut feedback)
 }
 
+type Outstanding {
+    stream: u64,
+    oldest: u64,
+    required: u64
+}
+
 pub opaque type Encoder {
     table: Table,
     capacity: u64,
     peer_known: u64,
     blocked_limit: u64,
     pending_limit: u64,
-    pending: List[(u64, u64)]
+    pending: List[Outstanding]
 }
 
 /// The encoding table starts empty and uses at most capacity and the peer's advertised
@@ -290,7 +326,7 @@ fn can_block(e: Encoder, stream: u64) -> bool noalloc {
     }
     let mut blocked = 0u64
     for i in 0u64 .. count {
-        let (id, required) = e.pending[i]
+        let Outstanding(stream: id, required: required, ..) = e.pending[i]
         if required <= e.peer_known {
             continue
         }
@@ -300,8 +336,8 @@ fn can_block(e: Encoder, stream: u64) -> bool noalloc {
         if blocked < e.blocked_limit {
             let mut first = true
             for j in 0u64 .. i {
-                let (prior, needed) = e.pending[j]
-                if prior == id && needed > e.peer_known {
+                let p = e.pending[j]
+                if p.stream == id && p.required > e.peer_known {
                     first = false
                     break
                 }
@@ -327,12 +363,7 @@ fn write_insert(f: Field, static_name: Option[u64], dynamic_name: Option[u64], h
 }
 
 fn write_field_prefix(required: u64, base: u64, capacity: u64, mut out: Bytes) {
-    let encoded = if required == 0 {
-        0u64
-    } else {
-        required % (2 * (capacity / FIELD_OVERHEAD)) + 1
-    }
-    field_coding.write_prefixed(encoded, 8, 0, mut out)
+    field_coding.write_prefixed(encoded_count(required, capacity), 8, 0, mut out)
     if base < required {
         field_coding.write_prefixed(required - base - 1, 7, 0x80, mut out)
     } else {
@@ -348,42 +379,83 @@ fn write_index(base: u64, index: u64, mut out: Bytes) {
     }
 }
 
-fn find_dynamic(t: Table, f: Field) -> Option[u64] noalloc {
-    let first = t.inserts - list.len(t.entries)
-    for i in 0u64 .. list.len(t.entries) {
-        if t.entries[i] == f {
-            return Some(first + i)
+fn find_dynamic(t: Table, f: Field) -> (Option[u64], Option[u64]) noalloc {
+    let mut name: Option[u64] = None
+    let mut i = t.len
+    let first = t.inserts - i
+    while i > 0 {
+        i -= 1
+        if let Some(entry) = table_entry(t, first + i) {
+            if entry.name == f.name {
+                if entry.value == f.value {
+                    return (Some(first + i), name)
+                }
+                if name == None {
+                    name = Some(t.inserts - (first + i) - 1)
+                }
+            }
         }
     }
-    None
+    (None, name)
 }
 
-/// Encode a section and any encoder stream additions. Once the table is full, use literals
-/// for misses. Existing entries stay available through acknowledgment and never need eviction.
+/// The oldest reference pins itself and every newer entry in this FIFO table.
+fn protected_insert(e: Encoder) -> u64 noalloc {
+    let mut oldest = e.peer_known
+    for p in e.pending {
+        oldest = order.min(oldest, p.oldest)
+    }
+    oldest
+}
+
+fn fits_after_eviction(t: Table, capacity: u64, size: u64, protected: u64) -> bool noalloc {
+    if size > capacity || t.inserts == wire.MAX_VARINT {
+        return false
+    }
+    let mut used = t.used
+    let mut i = 0u64
+    let first = t.inserts - t.len
+    while used > capacity - size {
+        if first + i >= protected {
+            return false
+        }
+        if let Some(entry) = table_entry(t, first + i) {
+            used -= field_size(entry)
+        }
+        i += 1
+    }
+    true
+}
+
+/// Encode a section and any encoder stream additions. Returns true if the section
+/// carries references that need acknowledgment. Keep those references until feedback.
 pub fn encode(mut e: Encoder, stream: u64, fields: List[Field], mut instructions: Bytes,
-    mut out: Bytes) -> Result[(), QpackError] {
+    mut out: Bytes) -> Result[bool, QpackError] {
     if e.capacity < FIELD_OVERHEAD {
         encode_section(fields, mut out)
-        return Ok(())
+        return Ok(false)
     }
     let base = e.table.inserts
     let blocking = can_block(e, stream)
     let references = list.len(e.pending) < e.pending_limit
+    let protected = protected_insert(e)
+    let mut oldest = wire.MAX_VARINT
     let mut required = 0u64
     let mut lines: Bytes = list.new()
     for f in fields {
         let (exact, name) = find_static(f.name, f.value)
         let mut index: Option[u64] = None
         if references && !sensitive(f.name) && exact == None {
-            index = find_dynamic(e.table, f)
+            let (existing, dynamic_name) = find_dynamic(e.table, f)
+            index = existing
             // Paths commonly have unique or request-specific values.
-            if index == None && f.name != string.as_bytes(":path") && field_size(f) <= e.capacity -
-                e.table.used {
+            if index == None && f.name != string.as_bytes(":path") && fits_after_eviction(e.table,
+                e.capacity, field_size(f), order.min(protected, oldest)) {
                 if e.table.capacity == 0 {
                     field_coding.write_prefixed(e.capacity, 5, 0x20, mut instructions)
                     e.table.capacity = e.capacity
                 }
-                write_insert(f, name, None, true, mut instructions)
+                write_insert(f, name, dynamic_name, true, mut instructions)
                 index = Some(e.table.inserts)
                 insert(mut e.table, clone(f))?
             }
@@ -391,6 +463,7 @@ pub fn encode(mut e: Encoder, stream: u64, fields: List[Field], mut instructions
         if let Some(i) = index {
             if i < e.peer_known || blocking {
                 write_index(base, i, mut lines)
+                oldest = order.min(oldest, i)
                 required = order.max(required, i + 1)
                 continue
             }
@@ -405,9 +478,21 @@ pub fn encode(mut e: Encoder, stream: u64, fields: List[Field], mut instructions
     write_field_prefix(required, prefix_base, e.table.max_capacity, mut out)
     list.append(mut out, lines)
     if required != 0 {
-        list.push(mut e.pending, (stream, required))
+        list.push(mut e.pending, Outstanding(stream: stream, oldest: oldest, required: required))
     }
-    Ok(())
+    Ok(required != 0)
+}
+
+/// Release references for a dynamic section whose bytes were never queued for sending.
+pub fn discard_section(mut e: Encoder, stream: u64) noalloc {
+    let mut i = list.len(e.pending)
+    while i > 0 {
+        i -= 1
+        if e.pending[i].stream == stream {
+            let _ = list.remove(mut e.pending, i)
+            return
+        }
+    }
 }
 
 /// Read complete decoder stream instructions. Stream Cancellation releases every section on
@@ -429,15 +514,18 @@ pub fn receive_decoder(mut e: Encoder, input: Bytes) -> Result[u64, QpackError] 
             Ok(None) => return Ok(at),
             Error(_) => return Error(DecoderStream),
         }
+        if n > wire.MAX_VARINT {
+            return Error(DecoderStream)
+        }
         if ack || b & 0x40 != 0 {
             let mut found = false
             let mut k = 0u64
             while k < list.len(e.pending) {
-                if e.pending[k].0 == n {
-                    let (_, required) = list.remove(mut e.pending, k)
+                if e.pending[k].stream == n {
+                    let p = list.remove(mut e.pending, k)
                     found = true
                     if ack {
-                        e.peer_known = order.max(e.peer_known, required)
+                        e.peer_known = order.max(e.peer_known, p.required)
                         break
                     }
                 } else {

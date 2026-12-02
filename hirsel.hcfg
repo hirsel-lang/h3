@@ -22,17 +22,18 @@ pkg_v1.Package(
         ("quic", Published(
             package: "hirsel.ai/quic",
             major: 1,
-            root: "sha256:f1b60d02e9a3874f15867df797332a12624b96b4da204a1ce30ee51bddce1939",
+            root: "sha256:8c3f283a657f85c19f6e634700ebe4a92f349d532444ec7acf9139ebef2efa62",
             locator: Git(
                 url: "https://github.com/hirsel-lang/quic",
-                rev: "a5748c22884d8d3458ca756599f0e289aff046d4",
+                rev: "e44654ae4271cea506284df4492860946ebd4c18",
                 reference: None,
                 dir: None,
             ),
             authority: [Net, Clock, Random, Secret],
         )),
     ],
-    tests: Some(Tests(sources: [("qpack_laws.hirsel", "laws"), ("qpack_vectors.hirsel", "qpack"), (
+    tests: Some(Tests(sources: [("qpack_laws.hirsel", "laws"), ("qpack_vectors.hirsel", "qpack"),
+        ("qpack_http_laws.hirsel", "laws"), (
         "http_laws.hirsel", "laws"), ("tls_vectors.hirsel", "laws")], root_limit: Some(67108864),
         grants: [], runs: [])),
 )

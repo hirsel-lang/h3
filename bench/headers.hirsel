@@ -55,7 +55,7 @@ fn upstream_bytes(cap: u64) -> (u64, u64) {
 }
 
 pub fn main(out: Stdout) -> Result[(), Exit] waits {
-    for cap in[0u64, 4096u64] {
+    for cap in [0u64, 4096u64] {
         let (headers, instructions) = upstream_bytes(cap)
         let mut row = string.from("capacity ")
         string.push_u64(mut row, cap)

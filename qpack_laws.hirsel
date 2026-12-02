@@ -11,7 +11,7 @@ fn f(name: Bytes, value: Bytes) -> qpack.Field {
 /// RFC 9204 §4.5.1.2 requires Base >= 0. A set sign bit with RIC zero always underflows.
 @test
 fn zero_insert_count_cannot_have_negative_base() -> Result[(), ()] {
-    for section in[b"\x00\x80", b"\x00\x81\xd9", b"\x00\xff\x00\xd9"] {
+    for section in [b"\x00\x80", b"\x00\x81\xd9", b"\x00\xff\x00\xd9"] {
         let mut fields: List[qpack.Field] = list.new()
         if let Error(Decompression) = qpack.decode_section(section, 0, list.len(section), 1024,
             mut fields) {} else {
@@ -86,7 +86,7 @@ fn rfc_9204_appendix_b() -> Result[(), ()] {
     assert(list.len(instructions) == 0)
     let cancellations = b"\x40\x7f\x01\x7f"
     assert(result.unwrap(result.unwrap(bound bytes 0 {
-        qpack.read_decoder_stream(cancellations, 0, list.len(cancellations))
+        qpack.receive_decoder(mut static_encoder, cancellations)
     })) == 3)
     let sample = f(b":path", b"/sample/path")
     let custom = f(b"custom-key", b"custom-value")
@@ -141,7 +141,7 @@ fn rfc_9204_appendix_b() -> Result[(), ()] {
 /// streams across different capacities and instruction orderings.
 @test
 fn decoder_stays_within_advertised_bounds() -> Result[(), ()] {
-    for cap in[64u64, 96u64, 128u64, 220u64] {
+    for cap in [64u64, 96u64, 128u64, 220u64] {
         let mut d = result.unwrap(qpack.decoder(cap, 2))
         let mut setter: Bytes = list.new()
         field_coding.write_prefixed(cap, 5, 0x20, mut setter)
@@ -156,7 +156,7 @@ fn decoder_stays_within_advertised_bounds() -> Result[(), ()] {
         list.append(mut pending, b"\x00\x80")
         let mut out: List[qpack.Field] = list.new()
         let mut ack: Bytes = list.new()
-        for id in[0u64, 4u64, 0u64] {
+        for id in [0u64, 4u64, 0u64] {
             if let Ok(Waiting) = qpack.decode(mut d, id, pending, 80, mut out, mut ack) {} else {
                 fail("an unfinished reference within the limit must wait")
             }
@@ -198,7 +198,7 @@ fn check_bounds(d: qpack.Decoder, cap: u64, blocked_cap: u64) {
 /// cancellations can never make the decoder exceed its table capacity or blocked-stream cap.
 @test
 fn seeded_peer_never_exceeds_qpack_bounds() -> Result[(), ()] {
-    for (cap, blocked_cap) in[(0u64, 0u64), (64u64, 0u64), (128u64, 2u64), (512u64, 4u64)] {
+    for (cap, blocked_cap) in [(0u64, 0u64), (64u64, 0u64), (128u64, 2u64), (512u64, 4u64)] {
         for seed in 1u64 .. 9 {
             let mut rng = 0x9e3779b97f4a7c15u64 ^ (seed * 0x100000001b3u64) ^ cap
             let mut d = result.unwrap(qpack.decoder(cap, blocked_cap))
@@ -302,5 +302,71 @@ fn seeded_peer_never_exceeds_qpack_bounds() -> Result[(), ()] {
             }
         }
     }
+    Ok(())
+}
+
+/// ACK of an insertion alone cannot release a referenced entry. With an exact fit for
+/// two entries, cancellation of the first section lets the next insert evict only A.
+@test
+fn encoder_eviction_waits_for_section_feedback() -> Result[(), ()] {
+    let mut enc = result.unwrap(qpack.encoder(68, 68, 4, 4))
+    let mut dec = result.unwrap(qpack.decoder(68, 4))
+    let mut instructions: Bytes = list.new()
+    let mut section: Bytes = list.new()
+    let a = list_f1(f(b"x", b"a"))
+    let b = list_f1(f(b"x", b"b"))
+    let c = list_f1(f(b"x", b"c"))
+    assert(result.unwrap(qpack.encode(mut enc, 0, a, mut instructions, mut section)))
+    assert(instructions == b"\x3f\x25\x41x\x01a" && section == b"\x02\x80\x10")
+    b_inserts(mut dec, instructions, 34, 1, 0)
+    list.clear(mut instructions)
+    list.clear(mut section)
+    assert(result.unwrap(qpack.encode(mut enc, 4, b, mut instructions, mut section)))
+    assert(instructions == b"\x80\x01b" && section == b"\x03\x80\x10")
+    b_inserts(mut dec, instructions, 68, 2, 0)
+    assert(result.unwrap(qpack.receive_decoder(mut enc, b"\x02")) == 1)
+    list.clear(mut instructions)
+    list.clear(mut section)
+    assert(!result.unwrap(qpack.encode(mut enc, 8, c, mut instructions, mut section)))
+    assert(instructions == b"" && section == b"\x00\x00\x21x\x01c")
+    b_decodes(mut dec, 8, section, c, b"")
+    // Stream 0 was cancelled. Stream 4 still references B at absolute index 1.
+    assert(result.unwrap(qpack.receive_decoder(mut enc, b"\x40")) == 1)
+    list.clear(mut section)
+    assert(result.unwrap(qpack.encode(mut enc, 8, c, mut instructions, mut section)))
+    assert(instructions == b"\x80\x01c" && section == b"\x04\x80\x10")
+    b_inserts(mut dec, instructions, 68, 3, 0)
+    b_decodes(mut dec, 8, section, c, b"\x88")
+    b_decodes(mut dec, 4, b"\x03\x80\x10", b, b"\x84")
+    let mut fields: List[qpack.Field] = list.new()
+    let mut feedback: Bytes = list.new()
+    if let Error(Decompression) = qpack.decode(mut dec, 0, b"\x03\x00\x81", 4096, mut fields,
+        mut feedback) {} else {
+        fail("an evicted absolute index still resolves")
+    }
+    Ok(())
+}
+
+/// The peer counts distinct potentially blocked streams. Repeated sections on the same
+/// stream share its slot, and an Insert Count Increment frees it without a section ACK.
+@test
+fn encoder_enforces_the_peers_blocked_stream_limit() -> Result[(), ()] {
+    let mut enc = result.unwrap(qpack.encoder(64, 64, 1, 4))
+    let fields = list_f1(f(b"x", b"y"))
+    let mut instructions: Bytes = list.new()
+    let mut section: Bytes = list.new()
+    assert(result.unwrap(qpack.encode(mut enc, 0, fields, mut instructions, mut section)))
+    assert(instructions == b"\x3f\x21\x41x\x01y" && section == b"\x02\x80\x10")
+    list.clear(mut instructions)
+    list.clear(mut section)
+    assert(result.unwrap(qpack.encode(mut enc, 0, fields, mut instructions, mut section)))
+    assert(section == b"\x02\x00\x80")
+    list.clear(mut section)
+    assert(!result.unwrap(qpack.encode(mut enc, 4, fields, mut instructions, mut section)))
+    assert(instructions == b"" && section == b"\x00\x00\x21x\x01y")
+    assert(result.unwrap(qpack.receive_decoder(mut enc, b"\x01")) == 1)
+    list.clear(mut section)
+    assert(result.unwrap(qpack.encode(mut enc, 4, fields, mut instructions, mut section)))
+    assert(instructions == b"" && section == b"\x02\x00\x80")
     Ok(())
 }

@@ -10,8 +10,8 @@ edges = ["hirsel.ai/quic@1", "std@1"]
 [[package]]
 id = "hirsel.ai/quic@1"
 version = "1.0.0"
-root = "sha256:f1b60d02e9a3874f15867df797332a12624b96b4da204a1ce30ee51bddce1939"
-source = "git:https://github.com/hirsel-lang/quic#a5748c22884d8d3458ca756599f0e289aff046d4"
+root = "sha256:8c3f283a657f85c19f6e634700ebe4a92f349d532444ec7acf9139ebef2efa62"
+source = "git:https://github.com/hirsel-lang/quic#e44654ae4271cea506284df4492860946ebd4c18"
 edges = ["std@1"]
 
 [[package]]

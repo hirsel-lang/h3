@@ -5,9 +5,9 @@ const SERVER: Addr = std.net.localhost(24202)
 fn config() -> quic.EndpointConfig {
     quic.EndpointConfig(member: 0, members: 1, cid: quic.cid_defaults(), max_mtu: 1200,
         retry: quic.retry_defaults(Never), ack: quic.ack_defaults(), path: quic.path_defaults(),
-        reset_key: result.unwrap(secret.seal(b"h3 law reset", "mac")), token_key: result.unwrap(
-        secret.seal(b"h3 law token", "kdf")), limits: quic.EndpointLimits(connections: 1,
-        unvalidated: 1, datagram_bytes: 0))
+        reset_key: result.unwrap(secret.seal(b"h3 law reset", "mac")),
+        token_key: result.unwrap(secret.seal(b"h3 law token", "kdf")),
+        limits: quic.EndpointLimits(connections: 1, unvalidated: 1, datagram_bytes: 0))
 }
 
 fn transport() -> quic.TransportConfig {
@@ -25,8 +25,8 @@ fn identity() -> quic.handshake.Identity {
     }
     list.push(mut scalar, 3)
     let mut point: Bytes = list.with_capacity(65)
-    let signing = result.unwrap(secret.sign_key(P256, provide.random_tape(take scalar),
-        "tls_serve sign(p256)", mut point))
+    let signing = result.unwrap(
+        secret.sign_key(P256, provide.random_tape(take scalar), "tls_serve sign(p256)", mut point))
     let key = result.unwrap(secret.narrow(signing, "tls_serve"))
     let mut chain: List[Bytes] = list.with_capacity(1)
     list.push(mut chain, cert_old())
@@ -39,27 +39,43 @@ type Side {
     h: Option[h3.Connection],
     handle: Option[quic.ConnectionHandle],
     raw: List[quic.Event],
-    events: List[h3.Event]
+    events: List[h3.Event],
+    measure: bool,
+    stream_bytes: Map[quic.StreamId, u64]
 }
 
 fn init_side(take q: quic.Endpoint) -> Side {
-    Side(q: take q, h: None, handle: None, raw: list.new(), events: list.new())
+    Side(q: take q, h: None, handle: None, raw: list.new(), events: list.new(), measure: false,
+        stream_bytes: map.new())
 }
 
 fn peers() -> (Side, Side) {
-    let profile = quic.ListenerProfile(identity: Some(identity()), transport: transport())
+    peers_with_streams(4)
+}
+
+fn peers_with_streams(streams: u64) -> (Side, Side) {
+    let mut tuning = transport()
+    tuning.max_streams_bidi = streams
+    tuning.initial_max_data = order.max(tuning.initial_max_data, streams * 2048)
+    let profile = quic.ListenerProfile(identity: Some(identity()), transport: clone(tuning))
     let mut profiles: List[quic.ListenerProfile] = list.with_capacity(1)
     list.push(mut profiles, take profile)
     let server = result.unwrap(quic.endpoint(provide.random(17), config(), take profiles))
     let mut client = result.unwrap(quic.endpoint(provide.random(39), config(), list.new()))
     let mut pins: List[quic.handshake.Pin] = list.with_capacity(1)
     list.push(mut pins, Cert(old_digest()))
-    let _ = result.unwrap(quic.connect(mut client, 0, SERVER, "server", take pins, None,
-        transport()))
+    let _ = result.unwrap(
+        quic.connect(mut client, 0, SERVER, "server", take pins, None, take tuning))
     (init_side(take client), init_side(take server))
 }
 
 fn pump(mut a: Side, mut b: Side, addr: Addr, now: u64) -> u64 {
+    let (n, parsed) = pump_h3(mut a, mut b, addr, now)
+    result.unwrap(parsed)
+    n
+}
+
+fn pump_h3(mut a: Side, mut b: Side, addr: Addr, now: u64) -> (u64, Result[(), u64]) {
     let mut wire: Bytes = list.with_capacity(38400)
     let mut tx: List[quic.Output] = list.with_capacity(33)
     let mut input: List[quic.Event] = list.new()
@@ -81,13 +97,22 @@ fn pump(mut a: Side, mut b: Side, addr: Addr, now: u64) -> u64 {
             b.handle = Some(id)
         }
     }
+    if b.measure {
+        for ev in input {
+            if let Readable(c, id) = ev {
+                let size = quic.received(b.q, c, id)
+                let _ = map.insert(mut b.stream_bytes, id, size)
+            }
+        }
+    }
+    let mut parsed: Result[(), u64] = Ok(())
     if let Some(mut conn) = b.h {
-        result.unwrap(h3.receive(mut conn, mut b.q, input, mut b.events))
+        parsed = h3.receive(mut conn, mut b.q, input, mut b.events)
     }
     while list.len(input) > 0 {
         list.push(mut b.raw, list.remove(mut input, 0))
     }
-    n
+    (n, parsed)
 }
 
 fn settle(mut client: Side, mut server: Side, now: u64) {
@@ -264,8 +289,8 @@ fn early_hints_shared_body_and_goaway() -> Result[(), ()] {
     settle(mut client, mut server, 2000000)
     assert(list.len(client.events) == 2)
     if let (Informational(_, hint), Responded(_, final)) = (client.events[0], client.events[1]) {
-        assert(hint.status == 103 && hint.fields == list_f1(f(b"link",
-            b"</style.css>; rel=preload")))
+        assert(
+            hint.status == 103 && hint.fields == list_f1(f(b"link", b"</style.css>; rel=preload")))
         assert(final.status == 200)
     } else {
         fail("103 must precede the final response")
@@ -378,8 +403,8 @@ fn priority_update_overrides_header_in_both_arrival_orders() -> Result[(), ()] {
 /// streams at the same urgency, which interleave round-robin; invalid syntax leaves base alone.
 @test
 fn absprio_scheduler_and_parser_match_rfc_9218() -> Result[(), ()] {
-    let priorities =[b"", b"u=0, i", b"u=6, i=?0, unknown=1", b"u=99, i", b"u=1, bad syntax!"]
-    let expected =[absprio.default(), absprio.priority(0, true), absprio.priority(6, false),
+    let priorities = [b"", b"u=0, i", b"u=6, i=?0, unknown=1", b"u=99, i", b"u=1, bad syntax!"]
+    let expected = [absprio.default(), absprio.priority(0, true), absprio.priority(6, false),
         absprio.priority(3, true), absprio.default()]
     for i in 0u64 .. 5 {
         let parsed = result.unwrap(bound bytes 0 {
@@ -571,60 +596,6 @@ fn goaway_cutoff_admits_below_and_refuses_at_or_above() -> Result[(), ()] {
     Ok(())
 }
 
-/// Opt-in dynamic QPACK over HTTP/3 compresses repeated headers and unblocks waiting requests
-/// once encoder instructions arrive.
-@test
-fn opt_in_dynamic_qpack_round_trips_over_h3() -> Result[(), ()] {
-    let (c0, s0) = peers()
-    let mut client = take c0
-    let mut server = take s0
-    settle(mut client, mut server, 1)
-    let mut lim = h3.defaults()
-    lim.qpack_max_table_capacity = 4096
-    lim.qpack_blocked_streams = 4
-    client.h = Some(result.unwrap(h3.start(mut client.q, option.unwrap(client.handle), true, clone(
-        lim))))
-    server.h = Some(result.unwrap(h3.start(mut server.q, option.unwrap(server.handle), false,
-        take lim)))
-    settle(mut client, mut server, 1000000)
-    let mut fields = get()
-    list.push(mut fields, f(b"x-custom-token", b"repeated-header-value-for-dynamic-table"))
-    for i in 0u64 .. 3 {
-        let mut req: List[qpack.Field] = clone(fields)
-        req[3] = f(b":path", if i == 0 {
-            b"/a"
-        } else if i == 1 {
-            b"/b"
-        } else {
-            b"/c"
-        })
-        let id = client_request(mut client, req, true)
-        settle(mut client, mut server, (2 + i) * 1000000)
-        answer(mut server, id, 200, list_f1(f(b"x-reply", b"dynamic-reply-value")), true)
-        release_slot(mut server, id)
-        settle(mut client, mut server, (5 + i) * 1000000)
-    }
-    let expected_req = list_f1(f(b"x-custom-token", b"repeated-header-value-for-dynamic-table"))
-    let mut req_count = 0u64
-    for ev in server.events {
-        if let Requested(_, req) = ev {
-            assert(req.fields == expected_req)
-            req_count += 1
-        }
-    }
-    assert(req_count == 3)
-    let expected_resp = list_f1(f(b"x-reply", b"dynamic-reply-value"))
-    let mut resp_count = 0u64
-    for ev in client.events {
-        if let Responded(_, resp) = ev {
-            assert(resp.status == 200 && resp.fields == expected_resp)
-            resp_count += 1
-        }
-    }
-    assert(resp_count == 3)
-    Ok(())
-}
-
 /// A4 over HTTP/3: a seeded adversary opens requests, resets, sends STOP_SENDING and provokes
 /// server resets (oversize body past Content-Length) in arbitrary order; live handler work
 /// never exceeds the QUIC bidi stream cap until handlers call h3.release.
@@ -725,7 +696,7 @@ fn server_connect_setting(mut client: Side) -> Option[u64] {
 /// controls whether a raw WebTransport CONNECT reaches a handler.
 @test
 fn extended_connect_setting_controls_wire_and_admission() -> Result[(), ()] {
-    for enabled in[false, true] {
+    for enabled in [false, true] {
         let (c0, s0) = peers()
         let mut client = take c0
         let mut server = take s0

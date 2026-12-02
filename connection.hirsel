@@ -16,8 +16,9 @@ pub type Limits {
 
 pub fn defaults() -> Limits noalloc {
     Limits(field_section_bytes: 32768, encoded_headers_bytes: 65536, settings_bytes: 1024,
-        priority_bytes: 256, early_priorities: 100, qpack_max_table_capacity: 0,
-        qpack_blocked_streams: 0, qpack_table_cap: 4096, qpack_pending_sections: 128,
+        priority_bytes: 256, early_priorities: 100,
+        qpack_max_table_capacity: int.narrow(qpack.DEFAULT_DYNAMIC_CAP), qpack_blocked_streams: 128,
+        qpack_table_cap: int.narrow(qpack.DEFAULT_DYNAMIC_CAP), qpack_pending_sections: 128,
         queued_prefix_bytes: 262144, skip_scratch_bytes: 4096, enable_connect_protocol: false)
 }
 
@@ -211,8 +212,8 @@ fn apply_priority(mut e: quic.Endpoint, handle: quic.ConnectionHandle, id: quic.
     } else {
         0u8
     }
-    let _ = quic.priority(mut e, handle, id, quic.Priority(urgency: p.urgency, then_high: group,
-        order: 1, then: tie))
+    let _ = quic.priority(mut e, handle, id,
+        quic.Priority(urgency: p.urgency, then_high: group, order: 1, then: tie))
 }
 
 fn early_update(h: Connection, n: u64) -> Option[u64] noalloc {
@@ -334,8 +335,8 @@ fn request_priority(fields: List[qpack.Field]) -> absprio.Priority {
 fn on_settings(mut h: Connection, settings: wire.Settings) -> Result[(), u64] noalloc {
     let max = setting(settings, wire.SETTINGS_QPACK_MAX_TABLE_CAPACITY, 0)
     let blocked = setting(settings, wire.SETTINGS_QPACK_BLOCKED_STREAMS, 0)
-    h.encode = qpack.encoder(max, u32_size(h.limits.qpack_table_cap), blocked, u32_size(
-        h.limits.qpack_pending_sections)) ?=> |_| wire.H3_SETTINGS_ERROR
+    h.encode = qpack.encoder(max, u32_size(h.limits.qpack_table_cap), blocked,
+        u32_size(h.limits.qpack_pending_sections)) ?=> |_| wire.H3_SETTINGS_ERROR
     h.peer_fields = setting(settings, wire.SETTINGS_MAX_FIELD_SECTION_SIZE, wire.MAX_VARINT)
     h.peer_connect = setting(settings, wire.SETTINGS_ENABLE_CONNECT_PROTOCOL, 0) == 1
     Ok(())
@@ -361,12 +362,28 @@ fn send_fields(mut h: Connection, mut e: quic.Endpoint, id: quic.StreamId, field
     let quic.StreamId(n) = id
     let mut instructions: Bytes = list.new()
     let mut section: Bytes = list.new()
-    qpack.encode(mut h.encode, n, fields, mut instructions, mut section) ?=> |_| Capacity
+    let dynamic = qpack.encode(mut h.encode, n, fields, mut instructions,
+        mut section) ?=> |_| Capacity
     if list.len(instructions) > 0 {
         let enc_stream = h.local[1]
-        send_prefix(mut h, mut e, enc_stream, take instructions, false)?
+        if let Error(error) = send_prefix(mut h, mut e, enc_stream, take instructions, false) {
+            // Encoder state has advanced. The connection must close if the peer cannot see
+            // those instructions in order.
+            let code = match error {
+                Transport(_) => wire.H3_CLOSED_CRITICAL_STREAM,
+                _ => wire.H3_EXCESSIVE_LOAD,
+            }
+            quic.close(mut e, h.handle, code, b"")
+            return Error(error)
+        }
     }
-    send_prefix(mut h, mut e, id, wire.frame(wire.FRAME_HEADERS, section), fin)
+    let sent = send_prefix(mut h, mut e, id, wire.frame(wire.FRAME_HEADERS, section), fin)
+    if let Error(_) = sent {
+        if dynamic {
+            qpack.discard_section(mut h.encode, n)
+        }
+    }
+    sent
 }
 
 /// Open a client request. The fields contain its pseudo-header fields followed by regular fields.
@@ -574,8 +591,9 @@ fn message_readable(mut h: Connection, mut e: quic.Endpoint, k: u64, mut events:
         }
     }
     loop {
-        match stream.next(mut h.exchanges[k].reader, mut e, h.handle, id, u32_size(
-            h.limits.encoded_headers_bytes), u32_size(h.limits.skip_scratch_bytes), None)? {
+        match stream.next(mut h.exchanges[k].reader, mut e, h.handle, id,
+            u32_size(h.limits.encoded_headers_bytes), u32_size(h.limits.skip_scratch_bytes),
+            None)? {
             Pending => return Ok(()),
             Finished => {
                 if let Head = h.exchanges[k].phase {
@@ -624,11 +642,15 @@ fn cancel_exchange(mut h: Connection, mut e: quic.Endpoint, k: u64, code: u64, m
 
 fn reset_exchange(mut h: Connection, mut e: quic.Endpoint, k: u64, code: u64) -> Result[(), u64] {
     let id = h.exchanges[k].id
+    clear_exchange(mut h, k)
+    stream.refuse(mut e, h.handle, id, code)
+    cancel_qpack(mut h, mut e, id)
+}
+
+fn cancel_qpack(mut h: Connection, mut e: quic.Endpoint, id: quic.StreamId) -> Result[(), u64] {
     let quic.StreamId(n) = id
     let mut feedback: Bytes = list.new()
     qpack.cancel(mut h.decode, n, mut feedback)
-    clear_exchange(mut h, k)
-    stream.refuse(mut e, h.handle, id, code)
     if list.len(feedback) > 0 {
         let dec_stream = h.local[2]
         send_prefix(mut h, mut e, dec_stream, take feedback, false) ?=> |_| wire.H3_EXCESSIVE_LOAD
@@ -857,7 +879,7 @@ fn opened(mut h: Connection, mut e: quic.Endpoint, id: quic.StreamId) -> Result[
                     let _ = list.remove(mut h.updates, i)
                 }
                 stream.refuse(mut e, h.handle, id, wire.H3_REQUEST_REJECTED)
-                return Ok(())
+                return cancel_qpack(mut h, mut e, id)
             }
         }
         start_exchange(mut h, id)

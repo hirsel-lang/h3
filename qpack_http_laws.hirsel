@@ -1,0 +1,194 @@
+const MODULES: u64 = 168
+
+fn module_request(i: u64) -> List[qpack.Field] {
+    let mut req = get()
+    req[3] = f(b":path", string.as_bytes("/modules/module-\(i).js"))
+    list.push(mut req, f(b"user-agent",
+        b"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"))
+    list.push(mut req, f(b"accept-language", b"en-US,en;q=0.9,fr;q=0.7"))
+    list.push(mut req, f(b"referer", b"https://example.test/modules/index.html"))
+    list.push(mut req, f(b"sec-fetch-mode", b"cors"))
+    list.push(mut req, f(b"sec-fetch-dest", b"script"))
+    take req
+}
+
+fn module_response(i: u64) -> List[qpack.Field] {
+    let mut fields: List[qpack.Field] = list.with_capacity(3)
+    list.push(mut fields, f(b"content-type", b"text/javascript; charset=utf-8"))
+    list.push(mut fields, f(b"cache-control", b"public, max-age=31536000, immutable"))
+    list.push(mut fields, f(b"etag", string.as_bytes("\"module-\(i)\"")))
+    take fields
+}
+
+fn header_wire_bytes(side: Side, control: u64) -> u64 {
+    let mut total = 0u64
+    for i in 0u64 .. MODULES {
+        let id: quic.StreamId = StreamId(i * 4)
+        total += option.unwrap(option.copied(map.get(side.stream_bytes, id)))
+    }
+    // Include SETTINGS and every QPACK instruction and feedback byte.
+    for i in 0u64 .. 3 {
+        let id: quic.StreamId = StreamId(control + i * 4)
+        total += option.unwrap(option.copied(map.get(side.stream_bytes, id)))
+    }
+    total
+}
+
+fn module_headers(dynamic: bool) -> (u64, u64) {
+    let (c0, s0) = peers_with_streams(MODULES)
+    let mut client = take c0
+    let mut server = take s0
+    settle(mut client, mut server, 1)
+    let mut limits = h3.defaults()
+    if !dynamic {
+        limits.qpack_max_table_capacity = 0
+        limits.qpack_blocked_streams = 0
+    }
+    client.measure = true
+    server.measure = true
+    connected_with_limits(mut client, true, limits)
+    connected_with_limits(mut server, false, limits)
+    settle(mut client, mut server, 1000000)
+    for i in 0u64 .. MODULES {
+        let id = client_request(mut client, module_request(i), true)
+        let expected: quic.StreamId = StreamId(i * 4)
+        assert(id == expected)
+    }
+    let mut requested = 0u64
+    let mut responded = 0u64
+    let mut seen: List[bool] = list.with_capacity(MODULES)
+    for _ in 0u64 .. MODULES {
+        list.push(mut seen, false)
+    }
+    for tick in 2u64 .. 200 {
+        settle(mut client, mut server, tick * 1000000)
+        while list.len(server.events) != 0 {
+            if let Requested(id, req) = list.remove(mut server.events, 0) {
+                let quic.StreamId(raw) = id
+                let i = raw / 4
+                let expected = module_request(i)
+                assert(req.method == b"GET" && req.scheme == Some(b"https") && req.authority ==
+                    Some(b"example.test") && req.path == Some(clone(expected[3].value)))
+                assert(req.fields == list.slice(expected, 4, list.len(expected)))
+                answer(mut server, id, 200, module_response(i), true)
+                release_slot(mut server, id)
+                requested += 1
+            }
+        }
+        for ev in client.events {
+            if let Responded(id, resp) = ev {
+                let quic.StreamId(raw) = id
+                let i = raw / 4
+                assert(!seen[i] && resp.status == 200 && resp.fields == module_response(i))
+                seen[i] = true
+                responded += 1
+            }
+        }
+        list.clear(mut client.events)
+        if responded == MODULES {
+            assert(requested == MODULES)
+            settle(mut client, mut server, (tick + 25) * 1000000)
+            return (header_wire_bytes(server, 2), header_wire_bytes(client, 3))
+        }
+    }
+    fail("not all module headers reached the HTTP/3 peer")
+}
+
+/// Count actual QUIC stream offsets including both QPACK streams and SETTINGS.
+@test
+fn dynamic_qpack_halves_168_module_header_bytes() -> Result[(), ()] {
+    let (static_req, static_resp) = module_headers(false)
+    let (dynamic_req, dynamic_resp) = module_headers(true)
+    if dynamic_req * 2 >= static_req || dynamic_resp * 2 >= static_resp {
+        fail(
+            "request bytes \(static_req) vs \(dynamic_req), response bytes \(static_resp) vs \(dynamic_resp)")
+    }
+    Ok(())
+}
+
+// RFC 9204 indexed static GET, https and /, literal :authority and post-base index zero.
+fn blocked_headers() -> Bytes {
+    wire.frame(wire.FRAME_HEADERS, b"\x02\x80\xd1\xd7\xc1\x50\x0bexample.com\x10")
+}
+
+fn open_raw(mut c: Side, bidi: bool) -> quic.StreamId {
+    result.unwrap(quic.open(mut c.q, option.unwrap(c.handle), bidi))
+}
+
+/// A partially received Insert With Literal Name can unblock only once its final byte arrives.
+@test
+fn qpack_request_waits_for_the_complete_encoder_instruction() -> Result[(), ()] {
+    let (c0, s0) = peers()
+    let mut client = take c0
+    let mut server = take s0
+    settle(mut client, mut server, 1)
+    connected(mut server, false)
+    let _ = raw_control(mut client)
+    let request = open_raw(mut client, true)
+    raw_send(mut client, request, blocked_headers(), true)
+    settle(mut client, mut server, 1000000)
+    assert(list.len(server.events) == 0)
+    let encoder = open_raw(mut client, false)
+    // Encoder stream type, capacity 64, one-byte literal name and the value length.
+    raw_send(mut client, encoder, b"\x02\x3f\x21\x41x\x01", false)
+    settle(mut client, mut server, 2000000)
+    assert(list.len(server.events) == 0)
+    raw_send(mut client, encoder, b"y", false)
+    settle(mut client, mut server, 3000000)
+    if let Requested(id, req) = server.events[0] {
+        assert(id == request && req.fields == list_f1(f(b"x", b"y")))
+    } else {
+        fail("expected unblocked request")
+    }
+    if let Finished(id) = server.events[1] {
+        assert(id == request)
+    } else {
+        fail("expected the blocked request to finish")
+    }
+    Ok(())
+}
+
+@test
+fn qpack_errors_close_http3_with_the_rfc_codes() -> Result[(), ()] {
+    for (fault, code) in [(0u64, 0x200u64), (1u64, 0x201u64), (2u64, 0x202u64), (3u64, 0x200u64)] {
+        let (c0, s0) = peers()
+        let mut client = take c0
+        let mut server = take s0
+        settle(mut client, mut server, 1)
+        let mut limits = h3.defaults()
+        limits.qpack_blocked_streams = 1
+        connected_with_limits(mut server, false, limits)
+        let _ = raw_control(mut client)
+        settle(mut client, mut server, 1000000)
+        if fault == 0 {
+            let id = open_raw(mut client, true)
+            // RIC zero cannot accompany a dynamic indexed field.
+            raw_send(mut client, id, wire.frame(wire.FRAME_HEADERS, b"\x00\x00\x80"), true)
+        } else if fault == 1 {
+            let id = open_raw(mut client, false)
+            // Encoder Set Capacity 4097, greater than the advertised 4096.
+            raw_send(mut client, id, b"\x02\x3f\xe2\x1f", false)
+        } else if fault == 2 {
+            let id = open_raw(mut client, false)
+            // Decoder Insert Count Increment of zero.
+            raw_send(mut client, id, b"\x03\x00", false)
+        } else {
+            for _ in 0u64 .. 2 {
+                let id = open_raw(mut client, true)
+                raw_send(mut client, id, blocked_headers(), true)
+            }
+        }
+        let (_, parsed) = pump_h3(mut client, mut server, CLIENT, 2000000)
+        assert(parsed == Error(code))
+        let _ = pump(mut server, mut client, SERVER, 2000000)
+        let mut closed = false
+        for ev in client.raw {
+            if let Closed(_, Application(code: actual)) = ev {
+                assert(actual == code)
+                closed = true
+            }
+        }
+        assert(closed)
+    }
+    Ok(())
+}
