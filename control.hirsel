@@ -220,3 +220,37 @@ pub fn local_preludes(max_field: u64, capacity: u64, blocked: u64, enable_connec
     list.push(mut out, b"\x03")
     take out
 }
+
+/// Read one bounded batch from the peer's QPACK encoder stream. True means the
+/// buffer filled and the stream may hold another batch.
+pub fn read_qpack_encoder(mut state: qpack.Decoder, mut e: quic.Endpoint, c: quic.ConnectionHandle,
+    id: quic.StreamId, mut buf: Bytes) -> Result[bool, u64] {
+    let ended = stream.read_more(mut e, c, id, mut buf) ?=> |_| wire.H3_CLOSED_CRITICAL_STREAM
+    let full = list.len(buf) == list.capacity(buf)
+    let used = qpack.receive_encoder(mut state, buf) ?=> |_| wire.QPACK_ENCODER_STREAM_ERROR
+    list.drop_prefix(mut buf, used)
+    if ended {
+        return Error(wire.H3_CLOSED_CRITICAL_STREAM)
+    }
+    if full && used == 0 {
+        return Error(wire.QPACK_ENCODER_STREAM_ERROR)
+    }
+    Ok(full)
+}
+
+/// Read one bounded batch from the peer's QPACK decoder stream. True means the
+/// buffer filled and the stream may hold another batch.
+pub fn read_qpack_decoder(mut state: qpack.Encoder, mut e: quic.Endpoint, c: quic.ConnectionHandle,
+    id: quic.StreamId, mut buf: Bytes) -> Result[bool, u64] {
+    let ended = stream.read_more(mut e, c, id, mut buf) ?=> |_| wire.H3_CLOSED_CRITICAL_STREAM
+    let full = list.len(buf) == list.capacity(buf)
+    let used = qpack.receive_decoder(mut state, buf) ?=> |_| wire.QPACK_DECODER_STREAM_ERROR
+    list.drop_prefix(mut buf, used)
+    if ended {
+        return Error(wire.H3_CLOSED_CRITICAL_STREAM)
+    }
+    if full && used == 0 {
+        return Error(wire.QPACK_DECODER_STREAM_ERROR)
+    }
+    Ok(full)
+}

@@ -737,17 +737,9 @@ pub fn read_data(mut h: Connection, mut e: quic.Endpoint, id: quic.StreamId, mut
 fn qpack_encoder_readable(mut h: Connection, mut e: quic.Endpoint, id: quic.StreamId,
     mut events: List[Event]) -> Result[(), u64] {
     loop {
-        let ended = stream.read_more(mut e, h.handle, id,
-            mut h.encoder_buf) ?=> |_| wire.H3_CLOSED_CRITICAL_STREAM
-        let full = list.len(h.encoder_buf) == list.capacity(h.encoder_buf)
         let (_, before, _) = qpack.decoder_usage(h.decode)
-        let used = qpack.receive_encoder(mut h.decode,
-            h.encoder_buf) ?=> |_| wire.QPACK_ENCODER_STREAM_ERROR
-        list.drop_prefix(mut h.encoder_buf, used)
+        let full = control.read_qpack_encoder(mut h.decode, mut e, h.handle, id, mut h.encoder_buf)?
         let (_, after, _) = qpack.decoder_usage(h.decode)
-        if ended {
-            return Error(wire.H3_CLOSED_CRITICAL_STREAM)
-        }
         if after > before {
             let mut feedback: Bytes = list.new()
             qpack.insert_count_increment(after - before, mut feedback)
@@ -768,31 +760,13 @@ fn qpack_encoder_readable(mut h: Connection, mut e: quic.Endpoint, id: quic.Stre
         if !full {
             return Ok(())
         }
-        if used == 0 {
-            return Error(wire.QPACK_ENCODER_STREAM_ERROR)
-        }
     }
 }
 
 fn qpack_decoder_readable(mut h: Connection, mut e: quic.Endpoint, id: quic.StreamId) -> Result[(),
     u64] {
-    loop {
-        let ended = stream.read_more(mut e, h.handle, id,
-            mut h.decoder_buf) ?=> |_| wire.H3_CLOSED_CRITICAL_STREAM
-        let full = list.len(h.decoder_buf) == list.capacity(h.decoder_buf)
-        let used = qpack.receive_decoder(mut h.encode,
-            h.decoder_buf) ?=> |_| wire.QPACK_DECODER_STREAM_ERROR
-        list.drop_prefix(mut h.decoder_buf, used)
-        if ended {
-            return Error(wire.H3_CLOSED_CRITICAL_STREAM)
-        }
-        if !full {
-            return Ok(())
-        }
-        if used == 0 {
-            return Error(wire.QPACK_DECODER_STREAM_ERROR)
-        }
-    }
+    while control.read_qpack_decoder(mut h.encode, mut e, h.handle, id, mut h.decoder_buf)? {}
+    Ok(())
 }
 
 fn read_control(mut h: Connection, mut e: quic.Endpoint, id: quic.StreamId, mut events: List[

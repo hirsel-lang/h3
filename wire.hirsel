@@ -106,10 +106,17 @@ pub type Head: key {
 /// The type and length that begin a frame (RFC 9114 §7.1) or capsule (RFC 9297 §3.2);
 /// None when input[at..end) does not yet hold both.
 pub fn read_head(input: Bytes, at: u64, end: u64) -> Option[Head] noalloc {
-    let mut i = at
-    let kind = read_varint(input, mut i, end)?
-    let len = read_varint(input, mut i, end)?
-    Some(Head(kind: kind, len: len, head: i - at))
+    let Ok(take c) = bitpack.cursor(input, at, end) else {
+        return None
+    }
+    let mut reader = take c
+    let Ok(kind) = quic.codec.take_varint(mut reader) else {
+        return None
+    }
+    let Ok(len) = quic.codec.take_varint(mut reader) else {
+        return None
+    }
+    Some(Head(kind: kind, len: len, head: bitpack.position(reader) - at))
 }
 
 pub fn write_head(kind: u64, len: u64, mut out: Bytes) {
@@ -122,7 +129,7 @@ pkg fn data_head(len: u64) -> (Inline[u8, 9], u64) noalloc {
     if len > MAX_VARINT {
         fail("varint above 2^62 - 1")
     }
-    let mut head: Inline[u8, 9] =[0; 9]
+    let mut head: Inline[u8, 9] = [0; 9]
     let width = varint_len(len)
     match width {
         1 => {
@@ -156,15 +163,11 @@ pub type Settings {
 /// identifiers that §7.2.4.1 reserves (0x00, 0x02 to 0x05), is H3_SETTINGS_ERROR; a payload
 /// that ends inside a pair is H3_FRAME_ERROR (§7.1).
 pub fn read_settings(input: Bytes, at: u64, end: u64) -> Result[Settings, u64] {
+    let mut reader = bitpack.cursor(input, at, end) ?=> |_| H3_FRAME_ERROR
     let mut pairs: List[(u64, u64)] = list.new()
-    let mut i = at
-    while i < end {
-        let Some(id) = read_varint(input, mut i, end) else {
-            return Error(H3_FRAME_ERROR)
-        }
-        let Some(value) = read_varint(input, mut i, end) else {
-            return Error(H3_FRAME_ERROR)
-        }
+    while bitpack.position(reader) < end {
+        let id = quic.codec.take_varint(mut reader) ?=> |_| H3_FRAME_ERROR
+        let value = quic.codec.take_varint(mut reader) ?=> |_| H3_FRAME_ERROR
         if id == 0x00 || (id >= 0x02 && id <= 0x05) {
             return Error(H3_SETTINGS_ERROR)
         }
