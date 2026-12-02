@@ -2,7 +2,8 @@ pkg_v1.Package(
     name: "hirsel.ai/h3",
     version: "1.0.0",
     min_hirsel: "0.4.4",
-    description: Some("HTTP/3 request streams, bounded QPACK, and extensible HTTP priorities over QUIC."),
+    description: Some(
+        "HTTP/3 request streams, bounded QPACK, and extensible HTTP priorities over QUIC."),
     charge: ChargeV1,
     sources: [
         ("wire.hirsel", "wire"),
@@ -21,16 +22,17 @@ pkg_v1.Package(
         ("quic", Published(
             package: "hirsel.ai/quic",
             major: 1,
-            root: "sha256:221216c7acc6a2cdc2396bad50bb2b204cfb3dae6f26614a32764fb934ce9c0f",
+            root: "sha256:22813942d5c2725bc3058bd7a0bd287f3c1fe884a2c5ef5a49c9026e167745a4",
             locator: Git(
-                url: "https://github.com/hirsel-lang/realtime",
-                rev: "ac056974ad1b940643b3399718de7e2515e4c01d",
+                url: "https://github.com/hirsel-lang/quic",
+                rev: "3beaf5cdd9a551b2aaefdb032bd54ff90fba2a72",
                 reference: None,
-                dir: Some("quic"),
+                dir: None,
             ),
             authority: [Net, Clock, Random, Secret],
         )),
     ],
-    tests: Some(Tests(sources: [("qpack_laws.hirsel", "laws"), ("qpack_vectors.hirsel", "qpack"), ("http_laws.hirsel", "laws"), ("tls_vectors.hirsel", "laws")],
-        root_limit: Some(67108864), grants: [], runs: [])),
+    tests: Some(Tests(sources: [("qpack_laws.hirsel", "laws"), ("qpack_vectors.hirsel", "qpack"), (
+        "http_laws.hirsel", "laws"), ("tls_vectors.hirsel", "laws")], root_limit: Some(67108864),
+        grants: [], runs: [])),
 )
