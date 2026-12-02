@@ -192,7 +192,7 @@ pub opaque type SharedWrite {
 }
 
 /// Prepare a DATA frame with an inline header and the original shared payload.
-pub fn shared_data(take body: quic.PayloadSlice, fin: bool) -> SharedWrite {
+pub fn shared_data(take body: quic.PayloadSlice, fin: bool) -> SharedWrite noalloc {
     let (head, head_len) = wire.data_head(quic.payload_len(body))
     SharedWrite(head: head, head_len: head_len, at: 0, body: take body, fin: fin)
 }

@@ -80,7 +80,7 @@ pub fn is_grease(n: u64) -> bool noalloc {
 }
 
 /// RFC 9000 §16 varint at input[at..end). None if the range is invalid or incomplete.
-pub fn read_varint(input: Bytes, mut at: u64, end: u64) -> Option[u64] {
+pub fn read_varint(input: Bytes, mut at: u64, end: u64) -> Option[u64] noalloc {
     match quic.codec.read_varint(input, mut at, end) {
         Ok(n) => Some(n),
         Error(_) => None,
@@ -92,7 +92,7 @@ pub fn write_varint(n: u64, mut out: Bytes) {
     quic.codec.append_varint(mut out, n)
 }
 
-pub fn varint_len(n: u64) -> u64 {
+pub fn varint_len(n: u64) -> u64 noalloc {
     quic.codec.varint_len(n)
 }
 
@@ -105,7 +105,7 @@ pub type Head: key {
 
 /// The type and length that begin a frame (RFC 9114 §7.1) or capsule (RFC 9297 §3.2);
 /// None when input[at..end) does not yet hold both.
-pub fn read_head(input: Bytes, at: u64, end: u64) -> Option[Head] {
+pub fn read_head(input: Bytes, at: u64, end: u64) -> Option[Head] noalloc {
     let mut i = at
     let kind = read_varint(input, mut i, end)?
     let len = read_varint(input, mut i, end)?
@@ -118,7 +118,7 @@ pub fn write_head(kind: u64, len: u64, mut out: Bytes) {
 }
 
 /// A DATA header fits in one type byte and one QUIC varint.
-pkg fn data_head(len: u64) -> (Inline[u8, 9], u64) {
+pkg fn data_head(len: u64) -> (Inline[u8, 9], u64) noalloc {
     if len > MAX_VARINT {
         fail("varint above 2^62 - 1")
     }

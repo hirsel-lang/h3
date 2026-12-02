@@ -197,7 +197,7 @@ fn find(h: Connection, id: quic.StreamId) -> Option[u64] noalloc {
 }
 
 fn apply_priority(mut e: quic.Endpoint, handle: quic.ConnectionHandle, id: quic.StreamId,
-    p: absprio.Priority) {
+    p: absprio.Priority) noalloc {
     let quic.StreamId(n) = id
     let tie = if p.incremental {
         0u64
