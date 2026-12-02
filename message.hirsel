@@ -16,13 +16,13 @@ pub type Response {
 
 pub type MessageError = Malformed | UnsupportedConnect
 
-fn name_byte(b: u8) -> bool {
+fn name_byte(b: u8) -> bool noalloc {
     (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'!' || b == b'#' || b == b'$' ||
         b == b'%' || b == b'&' || b == 0x27 || b == b'*' || b == b'+' || b == b'-' || b == b'.' ||
         b == b'^' || b == b'_' || b == 0x60 || b == b'|' || b == b'~'
 }
 
-fn valid_name(name: Bytes, start: u64) -> bool {
+fn valid_name(name: Bytes, start: u64) -> bool noalloc {
     if list.len(name) <= start {
         return false
     }
@@ -34,7 +34,7 @@ fn valid_name(name: Bytes, start: u64) -> bool {
     true
 }
 
-fn valid_value(value: Bytes) -> bool {
+fn valid_value(value: Bytes) -> bool noalloc {
     for b in value {
         if (b < 0x20 && b != 0x09) || b == 0x7f {
             return false
@@ -44,7 +44,7 @@ fn valid_value(value: Bytes) -> bool {
 }
 
 /// RFC 9114 §4.2 and §4.3 checks shared by both roles and trailers.
-fn field_prefix(fields: List[qpack.Field]) -> Result[u64, MessageError] {
+fn field_prefix(fields: List[qpack.Field]) -> Result[u64, MessageError] noalloc {
     let mut pseudo = 0u64
     for i in 0u64 .. list.len(fields) {
         let f = fields[i]
@@ -56,9 +56,11 @@ fn field_prefix(fields: List[qpack.Field]) -> Result[u64, MessageError] {
                 return Error(Malformed)
             }
             pseudo += 1
-        } else if !valid_name(f.name, 0) || f.name == b"connection" || f.name ==
-            b"proxy-connection" || f.name == b"keep-alive" || f.name == b"transfer-encoding" ||
-            f.name == b"upgrade" || (f.name == b"te" && f.value != b"trailers") {
+        } else if !valid_name(f.name, 0) || f.name == string.as_bytes("connection") || f.name ==
+            string.as_bytes("proxy-connection") || f.name == string.as_bytes("keep-alive") ||
+            f.name == string.as_bytes("transfer-encoding") || f.name == string.as_bytes(
+            "upgrade") || (f.name == string.as_bytes("te") && f.value != string.as_bytes(
+            "trailers")) {
             return Error(Malformed)
         }
     }
@@ -82,15 +84,15 @@ pub fn request(fields: List[qpack.Field]) -> Result[Request, MessageError] {
     let mut protocol: Option[Bytes] = None
     for i in 0u64 .. pseudo {
         let f = fields[i]
-        if f.name == b":method" {
+        if f.name == string.as_bytes(":method") {
             set_once(mut method, f.value)?
-        } else if f.name == b":scheme" {
+        } else if f.name == string.as_bytes(":scheme") {
             set_once(mut scheme, f.value)?
-        } else if f.name == b":authority" {
+        } else if f.name == string.as_bytes(":authority") {
             set_once(mut authority, f.value)?
-        } else if f.name == b":path" {
+        } else if f.name == string.as_bytes(":path") {
             set_once(mut path, f.value)?
-        } else if f.name == b":protocol" {
+        } else if f.name == string.as_bytes(":protocol") {
             set_once(mut protocol, f.value)?
         } else {
             return Error(Malformed)
@@ -99,7 +101,7 @@ pub fn request(fields: List[qpack.Field]) -> Result[Request, MessageError] {
     let Some(take m) = method else {
         return Error(Malformed)
     }
-    if m == b"CONNECT" {
+    if m == string.as_bytes("CONNECT") {
         if authority == None {
             return Error(Malformed)
         }
@@ -107,7 +109,7 @@ pub fn request(fields: List[qpack.Field]) -> Result[Request, MessageError] {
             if scheme == None || path == None {
                 return Error(Malformed)
             }
-            if p != b"webtransport" && p != b"webtransport-h3" {
+            if p != string.as_bytes("webtransport") && p != string.as_bytes("webtransport-h3") {
                 return Error(UnsupportedConnect)
             }
         } else if path != None || scheme != None {
@@ -121,8 +123,8 @@ pub fn request(fields: List[qpack.Field]) -> Result[Request, MessageError] {
 }
 
 pub fn response(fields: List[qpack.Field]) -> Result[Response, MessageError] {
-    if field_prefix(fields)? != 1 || fields[0].name != b":status" || list.len(fields[0].value) !=
-        3 {
+    if field_prefix(fields)? != 1 || fields[0].name != string.as_bytes(":status") || list.len(
+        fields[0].value) != 3 {
         return Error(Malformed)
     }
     let mut status = 0u16
@@ -139,7 +141,7 @@ pub fn response(fields: List[qpack.Field]) -> Result[Response, MessageError] {
     Ok(Response(status: status, fields: clone(list.slice(fields, 1, list.len(fields)))))
 }
 
-pub fn trailers(fields: List[qpack.Field]) -> Result[(), MessageError] {
+pub fn trailers(fields: List[qpack.Field]) -> Result[(), MessageError] noalloc {
     if field_prefix(fields)? != 0 {
         return Error(Malformed)
     }
@@ -154,10 +156,10 @@ pub fn push_status(status: u16, mut fields: List[qpack.Field]) {
 }
 
 /// Parse Content-Length without allocating. Repeated values are permitted only when equal.
-pub fn content_length(fields: List[qpack.Field]) -> Result[Option[u64], MessageError] {
+pub fn content_length(fields: List[qpack.Field]) -> Result[Option[u64], MessageError] noalloc {
     let mut length: Option[u64] = None
     for f in fields {
-        if f.name != b"content-length" {
+        if f.name != string.as_bytes("content-length") {
             continue
         }
         let mut i = 0u64

@@ -18,8 +18,8 @@ pub fn reader(client: bool, max_settings: u32, max_priority: u32) -> Reader {
         seen: false, goaway: None, max_settings: settings, max_priority: priority)
 }
 
-fn value(mut r: Reader, kind: u64, input: Bytes, at: u64, end: u64, mut out: List[Event]) -> Result[
-    (), u64] {
+fn read_event(client: bool, goaway: Option[u64], kind: u64, input: Bytes, at: u64, end: u64) ->
+    Result[Option[Event], u64] {
     if kind == wire.FRAME_SETTINGS {
         let s = wire.read_settings(input, at, end)?
         if let Some(v) = wire.setting(s, wire.SETTINGS_ENABLE_CONNECT_PROTOCOL) {
@@ -27,23 +27,20 @@ fn value(mut r: Reader, kind: u64, input: Bytes, at: u64, end: u64, mut out: Lis
                 return Error(wire.H3_SETTINGS_ERROR)
             }
         }
-        r.seen = true
-        list.push(mut out, Settings(take s))
-        return Ok(())
+        return Ok(Some(Settings(take s)))
     }
     let mut i = at
     let Some(id) = wire.read_varint(input, mut i, end) else {
         return Error(wire.H3_FRAME_ERROR)
     }
     if kind == wire.FRAME_PRIORITY_UPDATE || kind == wire.FRAME_PRIORITY_UPDATE_PUSH {
-        if r.client {
+        if client {
             return Error(wire.H3_FRAME_UNEXPECTED)
         }
         if kind == wire.FRAME_PRIORITY_UPDATE_PUSH || id % 4 != 0 {
             return Error(wire.H3_ID_ERROR)
         }
-        list.push(mut out, PriorityUpdate(id, absprio.parse(list.slice(input, i, end))))
-        return Ok(())
+        return Ok(Some(PriorityUpdate(id, absprio.parse(list.slice(input, i, end)))))
     }
     if i != end {
         return Error(wire.H3_FRAME_ERROR)
@@ -52,22 +49,20 @@ fn value(mut r: Reader, kind: u64, input: Bytes, at: u64, end: u64, mut out: Lis
         return Error(wire.H3_ID_ERROR)
     }
     if kind == wire.FRAME_MAX_PUSH_ID {
-        if r.client {
+        if client {
             return Error(wire.H3_FRAME_UNEXPECTED)
         }
-        return Ok(())
+        return Ok(None)
     }
-    if r.client && id % 4 != 0 {
+    if client && id % 4 != 0 {
         return Error(wire.H3_ID_ERROR)
     }
-    if let Some(prior) = r.goaway {
+    if let Some(prior) = goaway {
         if id > prior {
             return Error(wire.H3_ID_ERROR)
         }
     }
-    r.goaway = Some(id)
-    list.push(mut out, Goaway(id))
-    Ok(())
+    Ok(Some(Goaway(id)))
 }
 
 fn frames(mut r: Reader, extension_signal: Option[u64], mut out: List[Event]) -> Result[(), u64] {
@@ -122,9 +117,18 @@ fn frames(mut r: Reader, extension_signal: Option[u64], mut out: List[Event]) ->
         if avail < h.head + h.len {
             return Ok(())
         }
-        let raw: Bytes = clone(r.buf)
-        list.drop_prefix(mut r.buf, h.head + h.len)
-        value(mut r, h.kind, raw, h.head, h.head + h.len, mut out)?
+        let end = h.head + h.len
+        let parsed = read_event(r.client, r.goaway, h.kind, r.buf, h.head, end)
+        list.drop_prefix(mut r.buf, end)
+        if let Some(take event) = (take parsed)? {
+            if h.kind == wire.FRAME_SETTINGS {
+                r.seen = true
+            }
+            if let Goaway(id) = event {
+                r.goaway = Some(id)
+            }
+            list.push(mut out, take event)
+        }
     }
 }
 
@@ -149,12 +153,13 @@ pub opaque type PeerStreams {
     decoder: Option[quic.StreamId]
 }
 
-pub fn peer_streams() -> PeerStreams {
+pub fn peer_streams() -> PeerStreams noalloc {
     PeerStreams(control: None, encoder: None, decoder: None)
 }
 
 /// One stream of each critical type is allowed. This endpoint never promises or allows pushes.
-pub fn accept(mut p: PeerStreams, client: bool, id: quic.StreamId, kind: u64) -> Result[bool, u64] {
+pub fn accept(mut p: PeerStreams, client: bool, id: quic.StreamId, kind: u64) -> Result[bool,
+    u64] noalloc {
     let seen = if kind == wire.STREAM_CONTROL {
         p.control
     } else if kind == wire.STREAM_QPACK_ENCODER {
@@ -183,7 +188,7 @@ pub fn accept(mut p: PeerStreams, client: bool, id: quic.StreamId, kind: u64) ->
     Ok(true)
 }
 
-pub fn critical(p: PeerStreams, id: quic.StreamId) -> Option[u64] {
+pub fn critical(p: PeerStreams, id: quic.StreamId) -> Option[u64] noalloc {
     if p.control == Some(id) {
         return Some(wire.STREAM_CONTROL)
     }

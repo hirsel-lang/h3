@@ -13,7 +13,7 @@ pub type Limits {
     skip_scratch_bytes: u32
 }
 
-pub fn defaults() -> Limits {
+pub fn defaults() -> Limits noalloc {
     Limits(field_section_bytes: 32768, encoded_headers_bytes: 65536, settings_bytes: 1024,
         priority_bytes: 256, early_priorities: 100, qpack_max_table_capacity: 0,
         qpack_blocked_streams: 0, qpack_table_cap: 4096, qpack_pending_sections: 128,
@@ -84,11 +84,11 @@ pub opaque type Connection {
     updates: List[(u64, absprio.Priority)]
 }
 
-fn u32_size(n: u32) -> u64 {
+fn u32_size(n: u32) -> u64 noalloc {
     int.widen(n)
 }
 
-fn setting(s: wire.Settings, id: u64, fallback: u64) -> u64 {
+fn setting(s: wire.Settings, id: u64, fallback: u64) -> u64 noalloc {
     match wire.setting(s, id) {
         Some(n) => n,
         None => fallback,
@@ -131,7 +131,7 @@ fn flush_prefix(mut h: Connection, mut e: quic.Endpoint, id: quic.StreamId) -> R
     Ok(true)
 }
 
-fn has_prefix(h: Connection, id: quic.StreamId) -> bool {
+fn has_prefix(h: Connection, id: quic.StreamId) -> bool noalloc {
     for p in h.prefixes {
         if p.id == id {
             return true
@@ -187,7 +187,7 @@ fn exchange(id: quic.StreamId) -> Exchange {
         sent_final: false, sent_fin: false, tx_done: false, update: None)
 }
 
-fn find(h: Connection, id: quic.StreamId) -> Option[u64] {
+fn find(h: Connection, id: quic.StreamId) -> Option[u64] noalloc {
     for k in 0u64 .. list.len(h.exchanges) {
         if h.exchanges[k].id == id {
             return Some(k)
@@ -248,16 +248,30 @@ fn start_exchange(mut h: Connection, id: quic.StreamId) {
 }
 
 fn request_priority(fields: List[qpack.Field]) -> absprio.Priority {
+    let mut first: Option[u64] = None
     let mut combined: Bytes = list.new()
-    for f in fields {
-        if f.name == b"priority" {
-            if list.len(combined) > 0 {
-                list.append(mut combined, b",")
+    for i in 0u64 .. list.len(fields) {
+        let f = fields[i]
+        if f.name != string.as_bytes("priority") {
+            continue
+        }
+        if let Some(n) = first {
+            if list.len(combined) == 0 {
+                list.append(mut combined, fields[n].value)
             }
+            list.push(mut combined, b',')
             list.append(mut combined, f.value)
+        } else if list.len(f.value) != 0 {
+            first = Some(i)
         }
     }
-    absprio.parse(combined)
+    if list.len(combined) != 0 {
+        return absprio.parse(combined)
+    }
+    if let Some(n) = first {
+        return absprio.parse(fields[n].value)
+    }
+    absprio.default()
 }
 
 fn on_settings(mut h: Connection, settings: wire.Settings) -> Result[(), u64] {
@@ -270,7 +284,7 @@ fn on_settings(mut h: Connection, settings: wire.Settings) -> Result[(), u64] {
     Ok(())
 }
 
-fn checked_fields(fields: List[qpack.Field], limit: u64) -> bool {
+fn checked_fields(fields: List[qpack.Field], limit: u64) -> bool noalloc {
     let mut left = limit
     for f in fields {
         let n = list.len(f.name) + list.len(f.value) + qpack.FIELD_OVERHEAD
@@ -315,8 +329,8 @@ pub fn request(mut h: Connection, mut e: quic.Endpoint, fields: List[qpack.Field
     }
     start_exchange(mut h, id)
     let k = list.len(h.exchanges) - 1
-    h.exchanges[k].head_request = head.method == b"HEAD"
-    h.exchanges[k].connect_request = head.method == b"CONNECT"
+    h.exchanges[k].head_request = head.method == string.as_bytes("HEAD")
+    h.exchanges[k].connect_request = head.method == string.as_bytes("CONNECT")
     h.exchanges[k].sent_final = true
     h.exchanges[k].sent_fin = fin
     Ok(id)
@@ -728,7 +742,7 @@ fn read_uni(mut h: Connection, mut e: quic.Endpoint, id: quic.StreamId, mut even
     Ok(())
 }
 
-fn is_local_critical(h: Connection, id: quic.StreamId) -> bool {
+fn is_local_critical(h: Connection, id: quic.StreamId) -> bool noalloc {
     for s in h.local {
         if s == id {
             return true
@@ -879,8 +893,8 @@ pub fn update(mut h: Connection, mut e: quic.Endpoint, id: quic.StreamId, p: abs
     if n % 4 != 0 {
         return Error(Message)
     }
-    let mut field: Bytes = list.new()
-    absprio.format(p, mut field)
+    let (value, len) = absprio.field_value(p)
+    let frame = wire.priority_update(n, bytebuf.view_inline(value, 0, len))
     let ctrl_stream = h.local[0]
-    send_prefix(mut h, mut e, ctrl_stream, wire.priority_update(n, field), false)
+    send_prefix(mut h, mut e, ctrl_stream, take frame, false)
 }

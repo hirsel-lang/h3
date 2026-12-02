@@ -303,6 +303,10 @@ fn priority_order(early: bool) -> List[quic.StreamId] {
     let b = result.unwrap(quic.open(mut client.q, c, true))
     // RFC 9218 §7.2: type (QUIC varint 0xF0700), length 4, stream ID 4, and "u=0".
     let update = b"\x80\x0f\x07\x00\x04\x04u=0"
+    let head = option.unwrap(result.unwrap(bound bytes 0 {
+        wire.read_head(update, 0, list.len(update))
+    }))
+    assert(head == wire.Head(kind: 0xf0700, len: 4, head: 5))
     if early {
         raw_send(mut client, control, update, false)
         settle(mut client, mut server, 1000000)
@@ -348,12 +352,20 @@ fn priority_update_overrides_header_in_both_arrival_orders() -> Result[(), ()] {
 /// streams at the same urgency, which interleave round-robin; invalid syntax leaves base alone.
 @test
 fn absprio_scheduler_and_parser_match_rfc_9218() -> Result[(), ()] {
-    assert(absprio.parse(b"") == absprio.Priority(urgency: 3, incremental: false))
-    assert(absprio.parse(b"u=0, i") == absprio.Priority(urgency: 0, incremental: true))
-    assert(absprio.parse(b"u=6, i=?0, unknown=1") == absprio.Priority(urgency: 6,
-        incremental: false))
-    assert(absprio.parse(b"u=99, i") == absprio.Priority(urgency: 3, incremental: true))
-    assert(absprio.parse(b"u=1, bad syntax!") == absprio.default())
+    let priorities =[b"", b"u=0, i", b"u=6, i=?0, unknown=1", b"u=99, i", b"u=1, bad syntax!"]
+    let expected =[absprio.default(), absprio.priority(0, true), absprio.priority(6, false),
+        absprio.priority(3, true), absprio.default()]
+    for i in 0u64 .. 5 {
+        let parsed = result.unwrap(bound bytes 0 {
+            absprio.parse(priorities[i])
+        })
+        assert(parsed == expected[i])
+    }
+    let mut field: Bytes = list.with_capacity(6)
+    result.unwrap(bound bytes 0 {
+        absprio.format(absprio.priority(0, true), mut field)
+    })
+    assert(field == b"u=0, i")
     let mut s = absprio.scheduler()
     absprio.activate(mut s, 8, absprio.priority(2, false))
     absprio.activate(mut s, 4, absprio.priority(2, false))
@@ -361,23 +373,41 @@ fn absprio_scheduler_and_parser_match_rfc_9218() -> Result[(), ()] {
     absprio.activate(mut s, 16, absprio.priority(2, true))
     absprio.activate(mut s, 20, absprio.priority(5, false))
     // Non-incremental ascending stream ID first, staying on 4 until deactivated.
-    assert(absprio.next(mut s) == Some(4u64))
-    assert(absprio.next(mut s) == Some(4u64))
+    assert(result.unwrap(bound bytes 0 {
+        absprio.next(mut s)
+    }) == Some(4u64))
+    assert(result.unwrap(bound bytes 0 {
+        absprio.next(mut s)
+    }) == Some(4u64))
     absprio.deactivate(mut s, 4)
-    assert(absprio.next(mut s) == Some(8u64))
+    assert(result.unwrap(bound bytes 0 {
+        absprio.next(mut s)
+    }) == Some(8u64))
     absprio.deactivate(mut s, 8)
     // Incremental streams at urgency 2 interleave round-robin ahead of urgency 5.
-    assert(absprio.next(mut s) == Some(12u64))
-    assert(absprio.next(mut s) == Some(16u64))
-    assert(absprio.next(mut s) == Some(12u64))
+    assert(result.unwrap(bound bytes 0 {
+        absprio.next(mut s)
+    }) == Some(12u64))
+    assert(result.unwrap(bound bytes 0 {
+        absprio.next(mut s)
+    }) == Some(16u64))
+    assert(result.unwrap(bound bytes 0 {
+        absprio.next(mut s)
+    }) == Some(12u64))
     // Reprioritizing 20 to urgency 0 preempts urgency 2.
-    absprio.set_priority(mut s, 20, absprio.priority(0, false))
-    assert(absprio.next(mut s) == Some(20u64))
+    result.unwrap(bound bytes 0 {
+        absprio.set_priority(mut s, 20, absprio.priority(0, false))
+    })
+    assert(result.unwrap(bound bytes 0 {
+        absprio.next(mut s)
+    }) == Some(20u64))
     absprio.deactivate(mut s, 20)
     absprio.deactivate(mut s, 12)
     absprio.deactivate(mut s, 16)
     assert(absprio.is_empty(s))
-    assert(absprio.next(mut s) == None)
+    assert(result.unwrap(bound bytes 0 {
+        absprio.next(mut s)
+    }) == None)
     Ok(())
 }
 
@@ -445,7 +475,8 @@ fn large_shared_body_copies_only_once() -> Result[(), ()] {
         list.push(mut body, int.truncate((i * 31 + 7) % 251))
     }
     let len = list.len(body)
-    let frame_head = 1 + wire.varint_len(len)
+    // DATA type 0 uses one byte and length 20,000 uses four.
+    let frame_head = 5u64
     let handle = option.unwrap(server.handle)
     let before = quic.payload_bytes_copied(server.q, handle)
     let data = quic.payload_whole(shared.new(clone(body)))

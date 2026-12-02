@@ -75,7 +75,7 @@ pub const QPACK_DECODER_STREAM_ERROR: u64 = 0x0202
 pub const MAX_VARINT: u64 = quic.codec.MAX_VARINT
 
 /// RFC 9114 §7.2.8 and §6.2.3: reserved types of the form 0x1f * N + 0x21 carry no meaning.
-pub fn is_grease(n: u64) -> bool {
+pub fn is_grease(n: u64) -> bool noalloc {
     n >= 0x21 && (n - 0x21) % 0x1f == 0
 }
 
@@ -117,8 +117,34 @@ pub fn write_head(kind: u64, len: u64, mut out: Bytes) {
     write_varint(len, mut out)
 }
 
+/// A DATA header fits in one type byte and one QUIC varint.
+pkg fn data_head(len: u64) -> (Inline[u8, 9], u64) {
+    if len > MAX_VARINT {
+        fail("varint above 2^62 - 1")
+    }
+    let mut head: Inline[u8, 9] =[0; 9]
+    let width = varint_len(len)
+    match width {
+        1 => {
+            head[1] = int.narrow(len)
+        },
+        2 => {
+            let tagged: u16 = int.narrow(len | 0x4000)
+            inline.set_word_be(mut head, 1, tagged)
+        },
+        4 => {
+            let tagged: u32 = int.narrow(len | 0x80000000)
+            inline.set_word_be(mut head, 1, tagged)
+        },
+        _ => {
+            inline.set_word_be(mut head, 1, len | 0xc000000000000000)
+        },
+    }
+    (head, width + 1)
+}
+
 /// RFC 9114 §7.2.8: the HTTP/2 frame types with no HTTP/3 meaning are H3_FRAME_UNEXPECTED.
-pub fn reserved_frame(kind: u64) -> bool {
+pub fn reserved_frame(kind: u64) -> bool noalloc {
     kind == 0x02 || kind == 0x06 || kind == 0x08 || kind == 0x09
 }
 
@@ -152,7 +178,7 @@ pub fn read_settings(input: Bytes, at: u64, end: u64) -> Result[Settings, u64] {
     Ok(Settings(pairs: take pairs))
 }
 
-pub fn setting(s: Settings, id: u64) -> Option[u64] {
+pub fn setting(s: Settings, id: u64) -> Option[u64] noalloc {
     for (k, v) in s.pairs {
         if k == id {
             return Some(v)

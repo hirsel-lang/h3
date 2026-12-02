@@ -17,12 +17,12 @@ pub type Priority: key {
 }
 
 /// Default RFC 9218 priority: urgency 3, non-incremental.
-pub fn default() -> Priority {
+pub fn default() -> Priority noalloc {
     Priority(urgency: DEFAULT_URGENCY, incremental: false)
 }
 
 /// Constructs a Priority, clamping urgency above MAX_URGENCY to MAX_URGENCY.
-pub fn priority(urgency: u8, incremental: bool) -> Priority {
+pub fn priority(urgency: u8, incremental: bool) -> Priority noalloc {
     let u = if urgency > MAX_URGENCY {
         MAX_URGENCY
     } else {
@@ -33,58 +33,59 @@ pub fn priority(urgency: u8, incremental: bool) -> Priority {
 
 /// Appends the RFC 9218 Priority field value for p to out.
 pub fn format(p: Priority, mut out: Bytes) {
-    let u = if p.urgency > MAX_URGENCY {
-        MAX_URGENCY
+    let (value, length) = field_value(p)
+    list.append(mut out, bytebuf.view_inline(value, 0, length))
+}
+
+pkg fn field_value(p: Priority) -> (Inline[u8, 6], u64) noalloc {
+    let u = priority(p.urgency, p.incremental).urgency
+    let value: Inline[u8, 6] =[b'u', b'=', b'0' + u, b',', b' ', b'i']
+    (value, if p.incremental {
+        6
     } else {
-        p.urgency
-    }
-    list.push(mut out, b'u')
-    list.push(mut out, b'=')
-    list.push(mut out, b'0' + u)
-    if p.incremental {
-        list.append(mut out, b", i")
-    }
+        3
+    })
 }
 
 // ---------------------------------------------------------------------------------------
 // RFC 8941 Structured Fields Dictionary parsing for RFC 9218 Priority.
-fn is_ows(c: u8) -> bool {
+fn is_ows(c: u8) -> bool noalloc {
     c == 0x20 || c == 0x09
 }
 
-fn is_lcalpha(c: u8) -> bool {
+fn is_lcalpha(c: u8) -> bool noalloc {
     c >= b'a' && c <= b'z'
 }
 
-fn is_alpha(c: u8) -> bool {
+fn is_alpha(c: u8) -> bool noalloc {
     (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z')
 }
 
-fn is_digit(c: u8) -> bool {
+fn is_digit(c: u8) -> bool noalloc {
     c >= b'0' && c <= b'9'
 }
 
-fn is_key_start(c: u8) -> bool {
+fn is_key_start(c: u8) -> bool noalloc {
     is_lcalpha(c) || c == b'*'
 }
 
-fn is_key_char(c: u8) -> bool {
+fn is_key_char(c: u8) -> bool noalloc {
     is_lcalpha(c) || is_digit(c) || c == b'_' || c == b'-' || c == b'.' || c == b'*'
 }
 
-fn is_tchar(c: u8) -> bool {
+fn is_tchar(c: u8) -> bool noalloc {
     is_alpha(c) || is_digit(c) || c == b'!' || c == b'#' || c == b'$' || c == b'%' || c == b'&' ||
         c == b'\'' || c == b'*' || c == b'+' || c == b'-' || c == b'.' || c == b'^' || c == b'_' ||
         c == b'`' || c == b'|' || c == b'~'
 }
 
-fn skip_sp(b: Bytes, mut at: u64, end: u64) {
+fn skip_sp(b: Bytes, mut at: u64, end: u64) noalloc {
     while at < end && b[at] == 0x20 {
         at += 1
     }
 }
 
-fn skip_ows(b: Bytes, mut at: u64, end: u64) {
+fn skip_ows(b: Bytes, mut at: u64, end: u64) noalloc {
     while at < end && is_ows(b[at]) {
         at += 1
     }
@@ -94,7 +95,7 @@ type BareValue: key = IntVal(i64) | BoolVal(bool) | OtherVal
 
 /// Parses an RFC 8941 bare item (integer, decimal, string, token, byte sequence, boolean).
 /// Returns None on syntax error.
-fn parse_bare_item(b: Bytes, mut at: u64, end: u64) -> Option[BareValue] {
+fn parse_bare_item(b: Bytes, mut at: u64, end: u64) -> Option[BareValue] noalloc {
     if at >= end {
         return None
     }
@@ -212,7 +213,7 @@ fn parse_bare_item(b: Bytes, mut at: u64, end: u64) -> Option[BareValue] {
     None
 }
 
-fn skip_key(b: Bytes, mut at: u64, end: u64) -> Option[(u64, u64)] {
+fn skip_key(b: Bytes, mut at: u64, end: u64) -> Option[(u64, u64)] noalloc {
     if at >= end || !is_key_start(b[at]) {
         return None
     }
@@ -224,7 +225,7 @@ fn skip_key(b: Bytes, mut at: u64, end: u64) -> Option[(u64, u64)] {
     Some((start, at))
 }
 
-fn skip_parameters(b: Bytes, mut at: u64, end: u64) -> bool {
+fn skip_parameters(b: Bytes, mut at: u64, end: u64) -> bool noalloc {
     while at < end && b[at] == b';' {
         at += 1
         skip_sp(b, mut at, end)
@@ -241,7 +242,7 @@ fn skip_parameters(b: Bytes, mut at: u64, end: u64) -> bool {
     true
 }
 
-fn skip_inner_list(b: Bytes, mut at: u64, end: u64) -> bool {
+fn skip_inner_list(b: Bytes, mut at: u64, end: u64) -> bool noalloc {
     if at >= end || b[at] != b'(' {
         return false
     }
@@ -272,7 +273,7 @@ fn skip_inner_list(b: Bytes, mut at: u64, end: u64) -> bool {
 
 /// Parses an RFC 9218 Priority dictionary onto base. Unknown or out-of-range parameters
 /// are ignored; syntax errors leave base unchanged (RFC 9218 §4, RFC 8941 §4.2.2).
-pub fn parse_onto(input: Bytes, base: Priority) -> Priority {
+pub fn parse_onto(input: Bytes, base: Priority) -> Priority noalloc {
     let mut end = list.len(input)
     let mut at: u64 = 0
     skip_ows(input, mut at, end)
@@ -384,7 +385,7 @@ pub fn parse_onto(input: Bytes, base: Priority) -> Priority {
 }
 
 /// Parses an RFC 9218 Priority dictionary starting from default() (u=3, i=?0).
-pub fn parse(input: Bytes) -> Priority {
+pub fn parse(input: Bytes) -> Priority noalloc {
     parse_onto(input, default())
 }
 
@@ -415,12 +416,12 @@ pub opaque type Scheduler: send {
     nodes: List[Node]
 }
 
-fn empty_buckets() -> Inline[Bucket, 16] {
+fn empty_buckets() -> Inline[Bucket, 16] noalloc {
     let e = Bucket(head: NONE, tail: NONE)
     [e, e, e, e, e, e, e, e, e, e, e, e, e, e, e, e]
 }
 
-fn bucket_index(urgency: u8, incremental: bool) -> u64 {
+fn bucket_index(urgency: u8, incremental: bool) -> u64 noalloc {
     let u: u64 = int.widen(urgency)
     let base = u * 2
     if incremental {
@@ -431,7 +432,7 @@ fn bucket_index(urgency: u8, incremental: bool) -> u64 {
 }
 
 /// An empty scheduler (0 heap bytes).
-pub fn scheduler() -> Scheduler {
+pub fn scheduler() -> Scheduler noalloc {
     Scheduler(buckets: empty_buckets(), smallest_urgency: 8, count: 0, nodes: list.new())
 }
 
@@ -440,15 +441,15 @@ pub fn scheduler_charge(capacity: u64) -> u64 {
     option.unwrap(charge.seq(bytes[Node], capacity))
 }
 
-pub fn is_empty(s: Scheduler) -> bool {
+pub fn is_empty(s: Scheduler) -> bool noalloc {
     s.count == 0
 }
 
-pub fn len(s: Scheduler) -> u64 {
+pub fn len(s: Scheduler) -> u64 noalloc {
     s.count
 }
 
-fn find_node(s: Scheduler, id: u64) -> Option[u64] {
+fn find_node(s: Scheduler, id: u64) -> Option[u64] noalloc {
     for i in 0u64 .. list.len(s.nodes) {
         if s.nodes[i].id == id {
             return Some(i)
@@ -457,7 +458,7 @@ fn find_node(s: Scheduler, id: u64) -> Option[u64] {
     None
 }
 
-fn link_node(mut s: Scheduler, idx: u64) {
+fn link_node(mut s: Scheduler, idx: u64) noalloc {
     let node = s.nodes[idx]
     let bi = bucket_index(node.urgency, node.incremental)
     let id32: u32 = int.narrow(idx)
@@ -505,7 +506,7 @@ fn link_node(mut s: Scheduler, idx: u64) {
     }
 }
 
-fn update_smallest(mut s: Scheduler, changed: u8) {
+fn update_smallest(mut s: Scheduler, changed: u8) noalloc {
     if s.smallest_urgency < changed {
         return
     }
@@ -520,7 +521,7 @@ fn update_smallest(mut s: Scheduler, changed: u8) {
     s.smallest_urgency = 8
 }
 
-fn unlink_node(mut s: Scheduler, idx: u64) {
+fn unlink_node(mut s: Scheduler, idx: u64) noalloc {
     let node = s.nodes[idx]
     let bi = bucket_index(node.urgency, node.incremental)
     if node.prev != NONE {
@@ -559,7 +560,7 @@ pub fn activate(mut s: Scheduler, id: u64, prio: Priority) {
 }
 
 /// Updates the priority of id if it is currently active; no-op otherwise.
-pub fn set_priority(mut s: Scheduler, id: u64, prio: Priority) {
+pub fn set_priority(mut s: Scheduler, id: u64, prio: Priority) noalloc {
     let Some(idx) = find_node(s, id) else {
         return
     }
@@ -605,7 +606,7 @@ pub fn deactivate(mut s: Scheduler, id: u64) {
 }
 
 /// Returns the next stream id to schedule without rotating.
-pub fn peek(s: Scheduler) -> Option[u64] {
+pub fn peek(s: Scheduler) -> Option[u64] noalloc {
     if s.count == 0 || s.smallest_urgency >= 8 {
         return None
     }
@@ -623,7 +624,7 @@ pub fn peek(s: Scheduler) -> Option[u64] {
 
 /// Returns the next stream id to send DATA for. Non-incremental streams stay at the front
 /// of high until deactivated; incremental streams rotate to the back of low for round-robin.
-pub fn next(mut s: Scheduler) -> Option[u64] {
+pub fn next(mut s: Scheduler) -> Option[u64] noalloc {
     if s.count == 0 || s.smallest_urgency >= 8 {
         return None
     }
@@ -654,7 +655,7 @@ pub fn next(mut s: Scheduler) -> Option[u64] {
 }
 
 /// Empties the scheduler and releases its node buffer.
-pub fn clear(mut s: Scheduler) {
+pub fn clear(mut s: Scheduler) noalloc {
     s.buckets = empty_buckets()
     s.smallest_urgency = 8
     s.count = 0

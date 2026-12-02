@@ -69,7 +69,7 @@ pub fn reader(first: Option[u64]) -> Reader {
 }
 
 /// RFC 9114 §4.1 and §7.2, and RFC 9218 §7.2.
-pub fn forbidden(kind: u64) -> bool {
+pub fn forbidden(kind: u64) -> bool noalloc {
     kind == wire.FRAME_SETTINGS || kind == wire.FRAME_GOAWAY || kind == wire.FRAME_MAX_PUSH_ID ||
         kind == wire.FRAME_CANCEL_PUSH || kind == wire.FRAME_PUSH_PROMISE || kind ==
         wire.FRAME_PRIORITY_UPDATE || kind == wire.FRAME_PRIORITY_UPDATE_PUSH ||
@@ -184,42 +184,38 @@ pub fn refuse(mut e: quic.Endpoint, c: quic.ConnectionHandle, id: quic.StreamId,
 }
 
 pub opaque type SharedWrite {
-    head: Bytes,
+    head: Inline[u8, 9],
+    head_len: u64,
     at: u64,
     body: quic.PayloadSlice,
     fin: bool
 }
 
-/// Prepare a DATA frame. Only its varint header is allocated here.
+/// Prepare a DATA frame with an inline header and the original shared payload.
 pub fn shared_data(take body: quic.PayloadSlice, fin: bool) -> SharedWrite {
-    let mut head: Bytes = list.with_capacity(16)
-    wire.write_head(wire.FRAME_DATA, quic.payload_len(body), mut head)
-    SharedWrite(head: take head, at: 0, body: take body, fin: fin)
+    let (head, head_len) = wire.data_head(quic.payload_len(body))
+    SharedWrite(head: head, head_len: head_len, at: 0, body: take body, fin: fin)
 }
 
 /// True when handed to QUIC in full. A short write keeps its original shared backing and
 /// resumes from Writable. FIN is queued with the last slice.
 pub fn write_shared(mut w: SharedWrite, mut e: quic.Endpoint, c: quic.ConnectionHandle,
     id: quic.StreamId) -> Result[bool, quic.QuicError] {
-    if w.at < list.len(w.head) {
-        let n = quic.write(mut e, c, id, list.slice(w.head, w.at, list.len(w.head)), false)?
+    if w.at < w.head_len {
+        let n = quic.write(mut e, c, id, bytebuf.view_inline(w.head, w.at, w.head_len), false)?
         w.at += n
-        if w.at < list.len(w.head) {
+        if w.at < w.head_len {
             return Ok(false)
         }
     }
     let body = quic.payload_share(w.body)
-    if quic.write_shared(mut e, c, id, take body, w.fin)? {
-        return Ok(true)
-    }
-    let body2 = quic.payload_share(w.body)
-    let n = quic.write_shared_prefix(mut e, c, id, take body2, w.fin)?
+    let n = quic.write_shared_prefix(mut e, c, id, take body, w.fin)?
     if n == quic.payload_len(w.body) {
         return Ok(true)
     }
     if n > 0 {
-        let body3 = quic.payload_share(w.body)
-        w.body = option.unwrap(quic.payload_trim_front(take body3, n))
+        let rest = quic.payload_share(w.body)
+        w.body = option.unwrap(quic.payload_trim_front(take rest, n))
     }
     Ok(false)
 }

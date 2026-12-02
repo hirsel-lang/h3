@@ -74,6 +74,20 @@ fn rfc_9204_appendix_b() -> Result[(), ()] {
     b_decodes(mut d, 0, b1, path, b"")
     assert(qpack.literal_section(path, false) == b1)
     let authority = f(b":authority", b"www.example.com")
+    let static_fields = list_f2(f(b":method", b"GET"), clone(authority))
+    let mut static_encoder = result.unwrap(qpack.encoder(0, 0, 0, 0))
+    let mut static_section: Bytes = list.with_capacity(17)
+    let mut instructions: Bytes = list.new()
+    result.unwrap(result.unwrap(bound bytes 0 {
+        qpack.encode(mut static_encoder, 0, static_fields, mut instructions, mut static_section)
+    }))
+    // RFC 9204 static indices 17 and 0, with the RFC 7541 Appendix C.4.1 Huffman string.
+    assert(static_section == hex(b"0000d1508cf1e3c2e5f23a6ba0ab90f4ff"))
+    assert(list.len(instructions) == 0)
+    let cancellations = b"\x40\x7f\x01\x7f"
+    assert(result.unwrap(result.unwrap(bound bytes 0 {
+        qpack.read_decoder_stream(cancellations, 0, list.len(cancellations))
+    })) == 3)
     let sample = f(b":path", b"/sample/path")
     let custom = f(b"custom-key", b"custom-value")
     let b2_encoder = hex(b"3fbd01c00f7777772e6578616d706c652e636f6dc10c2f73616d706c652f70617468")
