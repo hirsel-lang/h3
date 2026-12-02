@@ -1,0 +1,270 @@
+fn hex(text: Bytes) -> Bytes {
+    let mut out: Bytes = list.with_capacity(list.len(text) / 2)
+    assert(std.hex.decode(mut out, text))
+    take out
+}
+
+fn f(name: Bytes, value: Bytes) -> qpack.Field {
+    qpack.Field(name: clone(name), value: clone(value))
+}
+
+/// RFC 9204 §4.5.1.2 requires Base >= 0. A set sign bit with RIC zero always underflows.
+@test
+fn zero_insert_count_cannot_have_negative_base() -> Result[(), ()] {
+    for section in[b"\x00\x80", b"\x00\x81\xd9", b"\x00\xff\x00\xd9"] {
+        let mut fields: List[qpack.Field] = list.new()
+        if let Error(Decompression) = qpack.decode_section(section, 0, list.len(section), 1024,
+            mut fields) {} else {
+            fail("a negative Delta Base decoded with zero Required Insert Count")
+        }
+    }
+    Ok(())
+}
+
+fn list_f1(take a: qpack.Field) -> List[qpack.Field] {
+    let mut out: List[qpack.Field] = list.with_capacity(1)
+    list.push(mut out, take a)
+    take out
+}
+
+fn list_f2(take a: qpack.Field, take b: qpack.Field) -> List[qpack.Field] {
+    let mut out: List[qpack.Field] = list.with_capacity(2)
+    list.push(mut out, take a)
+    list.push(mut out, take b)
+    take out
+}
+
+fn list_f3(take a: qpack.Field, take b: qpack.Field, take c: qpack.Field) -> List[qpack.Field] {
+    let mut out: List[qpack.Field] = list.with_capacity(3)
+    list.push(mut out, take a)
+    list.push(mut out, take b)
+    list.push(mut out, take c)
+    take out
+}
+
+fn list_u2(a: u64, b: u64) -> List[u64] {
+    let mut out: List[u64] = list.with_capacity(2)
+    list.push(mut out, a)
+    list.push(mut out, b)
+    take out
+}
+
+fn b_decodes(mut d: qpack.Decoder, id: u64, data: Bytes, fields: List[qpack.Field], ack: Bytes) {
+    let mut out: List[qpack.Field] = list.new()
+    let mut feedback: Bytes = list.new()
+    if let Ok(Decoded) = qpack.decode(mut d, id, data, 4096, mut out, mut feedback) {} else {
+        fail("the RFC example did not decode")
+    }
+    assert(out == fields)
+    assert(feedback == ack)
+}
+
+fn b_inserts(mut d: qpack.Decoder, data: Bytes, size: u64, count: u64, blocked: u64) {
+    assert(result.unwrap(qpack.receive_encoder(mut d, data)) == list.len(data))
+    assert(qpack.decoder_usage(d) == (size, count, blocked))
+}
+
+/// RFC 9204 Appendix B.1–B.5. Input bytes, resulting fields, acknowledgments and table sizes
+/// are transcribed from the RFC, including a field section delivered before its encoder data.
+@test
+fn rfc_9204_appendix_b() -> Result[(), ()] {
+    let mut d = result.unwrap(qpack.decoder(220, 1))
+    let path = list_f1(f(b":path", b"/index.html"))
+    let b1 = hex(b"0000510b2f696e6465782e68746d6c")
+    b_decodes(mut d, 0, b1, path, b"")
+    assert(qpack.literal_section(path, false) == b1)
+    let authority = f(b":authority", b"www.example.com")
+    let sample = f(b":path", b"/sample/path")
+    let custom = f(b"custom-key", b"custom-value")
+    let b2_encoder = hex(b"3fbd01c00f7777772e6578616d706c652e636f6dc10c2f73616d706c652f70617468")
+    let b2_section = b"\x03\x81\x10\x11"
+    assert(qpack.example_inserts(220, list_f2(clone(authority), clone(sample))) == b2_encoder)
+    assert(qpack.example_indices(220, 2, 0, list_u2(0u64, 1u64)) == b2_section)
+    b_inserts(mut d, b2_encoder, 106, 2, 0)
+    b_decodes(mut d, 4, b2_section, list_f2(clone(authority), clone(sample)), b"\x84")
+    let b3 = hex(b"4a637573746f6d2d6b65790c637573746f6d2d76616c7565")
+    assert(qpack.example_inserts(0, list_f1(clone(custom))) == b3)
+    b_inserts(mut d, b3, 160, 3, 0)
+    let mut feedback: Bytes = list.new()
+    qpack.insert_count_increment(1, mut feedback)
+    assert(feedback == b"\x01")
+    let b4 = b"\x05\x00\x80\xc1\x81"
+    assert(qpack.example_b4(220) == b4)
+    let mut out: List[qpack.Field] = list.new()
+    list.clear(mut feedback)
+    if let Ok(Waiting) = qpack.decode(mut d, 8, b4, 4096, mut out, mut feedback) {} else {
+        fail("the field section that references the delayed duplicate must wait")
+    }
+    assert(qpack.decoder_usage(d) == (160, 3, 1))
+    qpack.cancel(mut d, 8, mut feedback)
+    assert(feedback == b"\x48")
+    b_inserts(mut d, qpack.example_duplicate(2), 217, 4, 0)
+    b_decodes(mut d, 8, b4, list_f3(clone(authority), f(b":path", b"/"), clone(custom)), b"\x88")
+    let b5 = hex(b"810d637573746f6d2d76616c756532")
+    assert(qpack.example_reuse_name(f(b"custom-key", b"custom-value2"), 1) == b5)
+    b_inserts(mut d, b5, 215, 5, 0)
+    Ok(())
+}
+
+/// Independent RFC field size and the caller's limits bound inserts, evictions and blocked
+/// streams across different capacities and instruction orderings.
+@test
+fn decoder_stays_within_advertised_bounds() -> Result[(), ()] {
+    for cap in[64u64, 96u64, 128u64, 220u64] {
+        let mut d = result.unwrap(qpack.decoder(cap, 2))
+        let mut setter: Bytes = list.new()
+        field_coding.write_prefixed(cap, 5, 0x20, mut setter)
+        assert(result.unwrap(qpack.receive_encoder(mut d, setter)) == list.len(setter))
+        // Each entry occupies 34 bytes, so each table can only retain floor(cap / 34).
+        for i in 0u64 .. 64 {
+            assert(result.unwrap(qpack.receive_encoder(mut d, b"\x41x\x01y")) == 4)
+            assert(qpack.decoder_usage(d) == (order.min(i + 1, cap / 34) * 34, i + 1, 0))
+        }
+        let mut pending: Bytes = list.new()
+        field_coding.write_prefixed(65 % (2 * (cap / 32)) + 1, 8, 0, mut pending)
+        list.append(mut pending, b"\x00\x80")
+        let mut out: List[qpack.Field] = list.new()
+        let mut ack: Bytes = list.new()
+        for id in[0u64, 4u64, 0u64] {
+            if let Ok(Waiting) = qpack.decode(mut d, id, pending, 80, mut out, mut ack) {} else {
+                fail("an unfinished reference within the limit must wait")
+            }
+        }
+        if let Error(Decompression) = qpack.decode(mut d, 8, pending, 80, mut out,
+            mut ack) {} else {
+            fail("a third blocked stream exceeded the advertised limit")
+        }
+        assert(qpack.decoder_usage(d) == ((cap / 34) * 34, 64, 2))
+        qpack.cancel(mut d, 4, mut ack)
+        assert(ack == b"\x44")
+        if let Ok(Waiting) = qpack.decode(mut d, 8, pending, 80, mut out, mut ack) {} else {
+            fail("stream cancellation must free one blocked slot")
+        }
+        assert(qpack.decoder_usage(d) == ((cap / 34) * 34, 64, 2))
+    }
+    Ok(())
+}
+
+fn next_word(mut state: u64) -> u64 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 7)
+    state = state ^ (state << 17)
+    state
+}
+
+fn check_bounds(d: qpack.Decoder, cap: u64, blocked_cap: u64) {
+    let (used, _, blocked) = qpack.decoder_usage(d)
+    assert(used <= cap)
+    assert(blocked <= blocked_cap)
+}
+
+/// A seeded peer emitting arbitrary encoder instructions, blocking sections, overflows and
+/// cancellations can never make the decoder exceed its table capacity or blocked-stream cap.
+@test
+fn seeded_peer_never_exceeds_qpack_bounds() -> Result[(), ()] {
+    for (cap, blocked_cap) in[(0u64, 0u64), (64u64, 0u64), (128u64, 2u64), (512u64, 4u64)] {
+        for seed in 1u64 .. 9 {
+            let mut rng = 0x9e3779b97f4a7c15u64 ^ (seed * 0x100000001b3u64) ^ cap
+            let mut d = result.unwrap(qpack.decoder(cap, blocked_cap))
+            let mut active_cap = 0u64
+            let mut fields: List[qpack.Field] = list.new()
+            let mut feedback: Bytes = list.new()
+            for _ in 0u64 .. 96 {
+                let action = next_word(mut rng) % 6
+                if action == 0 {
+                    // Set Dynamic Table Capacity: valid within cap or deliberately over cap.
+                    let mut buf: Bytes = list.new()
+                    let target = if next_word(mut rng) % 3 == 0 {
+                        cap + 1 + next_word(mut rng) % 128
+                    } else if cap == 0 {
+                        0u64
+                    } else {
+                        next_word(mut rng) % (cap + 1)
+                    }
+                    field_coding.write_prefixed(target, 5, 0x20, mut buf)
+                    let res = qpack.receive_encoder(mut d, buf)
+                    if target > cap {
+                        if let Error(EncoderStream) = res {} else {
+                            fail("capacity past advertised max must fail")
+                        }
+                    } else {
+                        assert(result.unwrap(res) == list.len(buf))
+                        active_cap = target
+                    }
+                } else if action == 1 {
+                    // Literal insert of varying length (fits or exceeds active capacity).
+                    let nlen = 1 + next_word(mut rng) % 24
+                    let vlen = 1 + next_word(mut rng) % 48
+                    let mut buf: Bytes = list.new()
+                    field_coding.write_prefixed(nlen, 5, 0x40, mut buf)
+                    for _ in 0u64 .. nlen {
+                        list.push(mut buf, b'a' + int.narrow(next_word(mut rng) % 26))
+                    }
+                    field_coding.write_prefixed(vlen, 7, 0x00, mut buf)
+                    for _ in 0u64 .. vlen {
+                        list.push(mut buf, b'0' + int.narrow(next_word(mut rng) % 10))
+                    }
+                    let _ = qpack.receive_encoder(mut d, buf)
+                } else if action == 2 {
+                    // Duplicate or static-name insert with valid or out-of-range index.
+                    let mut buf: Bytes = list.new()
+                    if next_word(mut rng) % 2 == 0 {
+                        field_coding.write_prefixed(next_word(mut rng) % 16, 5, 0x00, mut buf)
+                    } else {
+                        field_coding.write_prefixed(next_word(mut rng) % 120, 6, 0xc0, mut buf)
+                        list.append(mut buf, b"\x02ok")
+                    }
+                    let _ = qpack.receive_encoder(mut d, buf)
+                } else if action == 3 {
+                    // Potentially blocking section targeting a future insert count.
+                    let stream = (next_word(mut rng) % 8) * 4
+                    let (_, inserts, _) = qpack.decoder_usage(d)
+                    let max_entries = cap / 32
+                    let mut section: Bytes = list.new()
+                    if max_entries > 0 {
+                        let future = inserts + 1 + next_word(mut rng) % max_entries
+                        let encoded = future % (2 * max_entries) + 1
+                        field_coding.write_prefixed(encoded, 8, 0, mut section)
+                        list.append(mut section, b"\x00\x80")
+                    } else {
+                        list.append(mut section, b"\x01\x00\x80")
+                    }
+                    list.clear(mut fields)
+                    list.clear(mut feedback)
+                    let _ = qpack.decode(mut d, stream, section, 256, mut fields, mut feedback)
+                } else if action == 4 {
+                    // Adversarial prefix / overflow / random section bytes.
+                    let stream = (next_word(mut rng) % 8) * 4
+                    let mut section: Bytes = list.new()
+                    let choice = next_word(mut rng) % 4
+                    if choice == 0 {
+                        list.append(mut section, b"\x00\x80")
+                    } else if choice == 1 {
+                        list.append(mut section,
+                            b"\x00\x7f\xff\xff\xff\xff\xff\xff\xff\xff\x01\x10")
+                    } else if choice == 2 {
+                        list.append(mut section,
+                            b"\x00\x00\x1f\xff\xff\xff\xff\xff\xff\xff\xff\x01")
+                    } else {
+                        let n = next_word(mut rng) % 12
+                        for _ in 0u64 .. n {
+                            list.push(mut section, int.truncate(next_word(mut rng)))
+                        }
+                    }
+                    list.clear(mut fields)
+                    list.clear(mut feedback)
+                    let _ = qpack.decode(mut d, stream, section, 256, mut fields, mut feedback)
+                } else {
+                    // Cancel a stream to exercise blocked-slot release.
+                    let stream = (next_word(mut rng) % 8) * 4
+                    list.clear(mut feedback)
+                    qpack.cancel(mut d, stream, mut feedback)
+                }
+                let (used, _, _) = qpack.decoder_usage(d)
+                assert(used <= active_cap)
+                check_bounds(d, cap, blocked_cap)
+            }
+        }
+    }
+    Ok(())
+}

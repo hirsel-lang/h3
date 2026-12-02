@@ -1,0 +1,36 @@
+pkg_v1.Package(
+    name: "hirsel.ai/h3",
+    version: "1.0.0",
+    min_hirsel: "0.4.4",
+    description: Some("HTTP/3 request streams, bounded QPACK, and extensible HTTP priorities over QUIC."),
+    charge: ChargeV1,
+    sources: [
+        ("wire.hirsel", "wire"),
+        ("field_coding.hirsel", "field_coding"),
+        ("qpack_tables.hirsel", "qpack"),
+        ("qpack.hirsel", "qpack"),
+        ("qpack_dynamic.hirsel", "qpack"),
+        ("absprio.hirsel", "absprio"),
+        ("message.hirsel", "message"),
+        ("stream.hirsel", "stream"),
+        ("control.hirsel", "control"),
+        ("connection.hirsel", "h3"),
+    ],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("quic", Published(
+            package: "hirsel.ai/quic",
+            major: 1,
+            root: "sha256:1931ea4e40c905668fc35df6b79056be02fc68bfe6133a28f632dc8a0d233e25",
+            locator: Git(
+                url: "https://github.com/hirsel-lang/realtime",
+                rev: "5fa4d7c52487c31c599909f05af1d0612e472f7d",
+                reference: None,
+                dir: Some("quic"),
+            ),
+            authority: [Net, Clock, Random, Secret],
+        )),
+    ],
+    tests: Some(Tests(sources: [("qpack_laws.hirsel", "laws"), ("qpack_vectors.hirsel", "qpack"), ("http_laws.hirsel", "laws"), ("tls_vectors.hirsel", "laws")],
+        root_limit: Some(67108864), grants: [], runs: [])),
+)

@@ -1,0 +1,254 @@
+/// RFC 9114 control-stream events. An extension can inspect unrecognized SETTINGS values.
+pub type Event = Settings(wire.Settings) | Goaway(u64) | PriorityUpdate(u64, absprio.Priority)
+
+pub opaque type Reader {
+    buf: Bytes,
+    skip: u64,
+    client: bool,
+    seen: bool,
+    goaway: Option[u64],
+    max_settings: u64,
+    max_priority: u64
+}
+
+pub fn reader(client: bool, max_settings: u32, max_priority: u32) -> Reader {
+    let settings: u64 = int.widen(max_settings)
+    let priority: u64 = int.widen(max_priority)
+    Reader(buf: list.with_capacity(order.max(settings, priority) + 16), skip: 0, client: client,
+        seen: false, goaway: None, max_settings: settings, max_priority: priority)
+}
+
+fn value(mut r: Reader, kind: u64, input: Bytes, at: u64, end: u64, mut out: List[Event]) -> Result[
+    (), u64] {
+    if kind == wire.FRAME_SETTINGS {
+        let s = wire.read_settings(input, at, end)?
+        if let Some(v) = wire.setting(s, wire.SETTINGS_ENABLE_CONNECT_PROTOCOL) {
+            if v > 1 {
+                return Error(wire.H3_SETTINGS_ERROR)
+            }
+        }
+        r.seen = true
+        list.push(mut out, Settings(take s))
+        return Ok(())
+    }
+    let mut i = at
+    let Some(id) = wire.read_varint(input, mut i, end) else {
+        return Error(wire.H3_FRAME_ERROR)
+    }
+    if kind == wire.FRAME_PRIORITY_UPDATE || kind == wire.FRAME_PRIORITY_UPDATE_PUSH {
+        if r.client {
+            return Error(wire.H3_FRAME_UNEXPECTED)
+        }
+        if kind == wire.FRAME_PRIORITY_UPDATE_PUSH || id % 4 != 0 {
+            return Error(wire.H3_ID_ERROR)
+        }
+        list.push(mut out, PriorityUpdate(id, absprio.parse(list.slice(input, i, end))))
+        return Ok(())
+    }
+    if i != end {
+        return Error(wire.H3_FRAME_ERROR)
+    }
+    if kind == wire.FRAME_CANCEL_PUSH {
+        return Error(wire.H3_ID_ERROR)
+    }
+    if kind == wire.FRAME_MAX_PUSH_ID {
+        if r.client {
+            return Error(wire.H3_FRAME_UNEXPECTED)
+        }
+        return Ok(())
+    }
+    if r.client && id % 4 != 0 {
+        return Error(wire.H3_ID_ERROR)
+    }
+    if let Some(prior) = r.goaway {
+        if id > prior {
+            return Error(wire.H3_ID_ERROR)
+        }
+    }
+    r.goaway = Some(id)
+    list.push(mut out, Goaway(id))
+    Ok(())
+}
+
+fn frames(mut r: Reader, extension_signal: Option[u64], mut out: List[Event]) -> Result[(), u64] {
+    loop {
+        let avail = list.len(r.buf)
+        if r.skip > 0 {
+            let n = order.min(r.skip, avail)
+            list.drop_prefix(mut r.buf, n)
+            r.skip -= n
+            if r.skip > 0 {
+                return Ok(())
+            }
+            continue
+        }
+        let Some(h) = wire.read_head(r.buf, 0, avail) else {
+            return Ok(())
+        }
+        if !r.seen && h.kind != wire.FRAME_SETTINGS {
+            return Error(wire.H3_MISSING_SETTINGS)
+        }
+        if h.kind == wire.FRAME_HEADERS || h.kind == wire.FRAME_DATA || h.kind ==
+            wire.FRAME_PUSH_PROMISE || wire.reserved_frame(h.kind) || extension_signal == Some(
+            h.kind) {
+            return Error(wire.H3_FRAME_UNEXPECTED)
+        }
+        let priority = h.kind == wire.FRAME_PRIORITY_UPDATE || h.kind ==
+            wire.FRAME_PRIORITY_UPDATE_PUSH
+        if priority && r.client {
+            return Error(wire.H3_FRAME_UNEXPECTED)
+        }
+        if h.kind == wire.FRAME_SETTINGS {
+            if r.seen {
+                return Error(wire.H3_FRAME_UNEXPECTED)
+            }
+            if h.len > r.max_settings {
+                return Error(wire.H3_EXCESSIVE_LOAD)
+            }
+        } else if priority {
+            if h.len > r.max_priority {
+                return Error(wire.H3_EXCESSIVE_LOAD)
+            }
+        } else if h.kind == wire.FRAME_GOAWAY || h.kind == wire.FRAME_MAX_PUSH_ID || h.kind ==
+            wire.FRAME_CANCEL_PUSH {
+            if h.len > 8 {
+                return Error(wire.H3_FRAME_ERROR)
+            }
+        } else {
+            list.drop_prefix(mut r.buf, h.head)
+            r.skip = h.len
+            continue
+        }
+        if avail < h.head + h.len {
+            return Ok(())
+        }
+        let raw: Bytes = clone(r.buf)
+        list.drop_prefix(mut r.buf, h.head + h.len)
+        value(mut r, h.kind, raw, h.head, h.head + h.len, mut out)?
+    }
+}
+
+pub fn receive(mut r: Reader, mut e: quic.Endpoint, c: quic.ConnectionHandle, id: quic.StreamId,
+    extension_signal: Option[u64], mut out: List[Event]) -> Result[(), u64] {
+    loop {
+        let ended = stream.read_more(mut e, c, id, mut r.buf) ?=> |_| wire.H3_CLOSED_CRITICAL_STREAM
+        let full = list.len(r.buf) == list.capacity(r.buf)
+        frames(mut r, extension_signal, mut out)?
+        if ended {
+            return Error(wire.H3_CLOSED_CRITICAL_STREAM)
+        }
+        if !full {
+            return Ok(())
+        }
+    }
+}
+
+pub opaque type PeerStreams {
+    control: Option[quic.StreamId],
+    encoder: Option[quic.StreamId],
+    decoder: Option[quic.StreamId]
+}
+
+pub fn peer_streams() -> PeerStreams {
+    PeerStreams(control: None, encoder: None, decoder: None)
+}
+
+/// One stream of each critical type is allowed. This endpoint never promises or allows pushes.
+pub fn accept(mut p: PeerStreams, client: bool, id: quic.StreamId, kind: u64) -> Result[bool, u64] {
+    let seen = if kind == wire.STREAM_CONTROL {
+        p.control
+    } else if kind == wire.STREAM_QPACK_ENCODER {
+        p.encoder
+    } else if kind == wire.STREAM_QPACK_DECODER {
+        p.decoder
+    } else if kind == wire.STREAM_PUSH {
+        return Error(if client {
+            wire.H3_ID_ERROR
+        } else {
+            wire.H3_STREAM_CREATION_ERROR
+        })
+    } else {
+        return Ok(false)
+    }
+    if seen != None {
+        return Error(wire.H3_STREAM_CREATION_ERROR)
+    }
+    if kind == wire.STREAM_CONTROL {
+        p.control = Some(id)
+    } else if kind == wire.STREAM_QPACK_ENCODER {
+        p.encoder = Some(id)
+    } else {
+        p.decoder = Some(id)
+    }
+    Ok(true)
+}
+
+pub fn critical(p: PeerStreams, id: quic.StreamId) -> Option[u64] {
+    if p.control == Some(id) {
+        return Some(wire.STREAM_CONTROL)
+    }
+    if p.encoder == Some(id) {
+        return Some(wire.STREAM_QPACK_ENCODER)
+    }
+    if p.decoder == Some(id) {
+        return Some(wire.STREAM_QPACK_DECODER)
+    }
+    None
+}
+
+pub fn local_preludes(max_field: u64, capacity: u64, blocked: u64, connect: bool, extras: List[(u64,
+    u64)]) -> List[Bytes] {
+    let mut pairs: List[(u64, u64)] = list.new()
+    list.push(mut pairs, (wire.SETTINGS_QPACK_MAX_TABLE_CAPACITY, capacity))
+    list.push(mut pairs, (wire.SETTINGS_QPACK_BLOCKED_STREAMS, blocked))
+    list.push(mut pairs, (wire.SETTINGS_MAX_FIELD_SECTION_SIZE, max_field))
+    if connect {
+        list.push(mut pairs, (wire.SETTINGS_ENABLE_CONNECT_PROTOCOL, 1))
+    }
+    list.append(mut pairs, extras)
+    let mut control: Bytes = list.with_capacity(64)
+    wire.write_varint(wire.STREAM_CONTROL, mut control)
+    wire.write_settings(pairs, mut control)
+    let mut out: List[Bytes] = list.with_capacity(3)
+    list.push(mut out, take control)
+    list.push(mut out, b"\x02")
+    list.push(mut out, b"\x03")
+    take out
+}
+
+/// Process QPACK's critical streams on a connection that advertised a zero-capacity table.
+/// Decoder cancellation integers may span reads, so retain their partial prefix in scratch.
+pub fn receive_static_qpack(mut e: quic.Endpoint, c: quic.ConnectionHandle, id: quic.StreamId,
+    encoder: bool, mut scratch: Bytes) -> Result[(), u64] {
+    loop {
+        if encoder {
+            let mut chunk: Bytes = list.with_capacity(256)
+            let fin = stream.read_more(mut e, c, id,
+                mut chunk) ?=> |_| wire.H3_CLOSED_CRITICAL_STREAM
+            let _ = qpack.read_encoder_stream(chunk, 0, list.len(
+                chunk)) ?=> |_| wire.QPACK_ENCODER_STREAM_ERROR
+            if fin {
+                return Error(wire.H3_CLOSED_CRITICAL_STREAM)
+            }
+            if list.len(chunk) < list.capacity(chunk) {
+                return Ok(())
+            }
+        } else {
+            let fin = stream.read_more(mut e, c, id,
+                mut scratch) ?=> |_| wire.H3_CLOSED_CRITICAL_STREAM
+            let full = list.len(scratch) == list.capacity(scratch)
+            let consumed = qpack.read_decoder_stream(scratch, 0, list.len(
+                scratch)) ?=> |_| wire.QPACK_DECODER_STREAM_ERROR
+            list.drop_prefix(mut scratch, consumed)
+            if fin {
+                return Error(wire.H3_CLOSED_CRITICAL_STREAM)
+            }
+            if !full {
+                return Ok(())
+            }
+            if consumed == 0 {
+                return Error(wire.QPACK_DECODER_STREAM_ERROR)
+            }
+        }
+    }
+}

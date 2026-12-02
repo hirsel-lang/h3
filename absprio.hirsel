@@ -1,0 +1,662 @@
+// RFC 9218 Extensible Prioritization Scheme for HTTP: Priority dictionary parsing
+// (RFC 8941) and H2O-style 8-urgency high/low stream scheduler. Standalone and pure so
+// both HTTP/2 and HTTP/3 can share the exact same module.
+/// RFC 9218 §4.1: default urgency when omitted or out of range.
+pub const DEFAULT_URGENCY: u8 = 3
+
+/// RFC 9218 §4.1: lowest urgency (highest numeric value).
+pub const MAX_URGENCY: u8 = 7
+
+/// Number of urgency levels (0..=7).
+pub const URGENCY_LEVELS: u64 = 8
+
+/// RFC 9218 stream priority: urgency 0 (highest) to 7 (lowest) and incremental flag.
+pub type Priority: key {
+    urgency: u8,
+    incremental: bool
+}
+
+/// Default RFC 9218 priority: urgency 3, non-incremental.
+pub fn default() -> Priority {
+    Priority(urgency: DEFAULT_URGENCY, incremental: false)
+}
+
+/// Constructs a Priority, clamping urgency above MAX_URGENCY to MAX_URGENCY.
+pub fn priority(urgency: u8, incremental: bool) -> Priority {
+    let u = if urgency > MAX_URGENCY {
+        MAX_URGENCY
+    } else {
+        urgency
+    }
+    Priority(urgency: u, incremental)
+}
+
+/// Appends the RFC 9218 Priority field value for p to out.
+pub fn format(p: Priority, mut out: Bytes) {
+    let u = if p.urgency > MAX_URGENCY {
+        MAX_URGENCY
+    } else {
+        p.urgency
+    }
+    list.push(mut out, b'u')
+    list.push(mut out, b'=')
+    list.push(mut out, b'0' + u)
+    if p.incremental {
+        list.append(mut out, b", i")
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// RFC 8941 Structured Fields Dictionary parsing for RFC 9218 Priority.
+fn is_ows(c: u8) -> bool {
+    c == 0x20 || c == 0x09
+}
+
+fn is_lcalpha(c: u8) -> bool {
+    c >= b'a' && c <= b'z'
+}
+
+fn is_alpha(c: u8) -> bool {
+    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z')
+}
+
+fn is_digit(c: u8) -> bool {
+    c >= b'0' && c <= b'9'
+}
+
+fn is_key_start(c: u8) -> bool {
+    is_lcalpha(c) || c == b'*'
+}
+
+fn is_key_char(c: u8) -> bool {
+    is_lcalpha(c) || is_digit(c) || c == b'_' || c == b'-' || c == b'.' || c == b'*'
+}
+
+fn is_tchar(c: u8) -> bool {
+    is_alpha(c) || is_digit(c) || c == b'!' || c == b'#' || c == b'$' || c == b'%' || c == b'&' ||
+        c == b'\'' || c == b'*' || c == b'+' || c == b'-' || c == b'.' || c == b'^' || c == b'_' ||
+        c == b'`' || c == b'|' || c == b'~'
+}
+
+fn skip_sp(b: Bytes, mut at: u64, end: u64) {
+    while at < end && b[at] == 0x20 {
+        at += 1
+    }
+}
+
+fn skip_ows(b: Bytes, mut at: u64, end: u64) {
+    while at < end && is_ows(b[at]) {
+        at += 1
+    }
+}
+
+type BareValue: key = IntVal(i64) | BoolVal(bool) | OtherVal
+
+/// Parses an RFC 8941 bare item (integer, decimal, string, token, byte sequence, boolean).
+/// Returns None on syntax error.
+fn parse_bare_item(b: Bytes, mut at: u64, end: u64) -> Option[BareValue] {
+    if at >= end {
+        return None
+    }
+    let c = b[at]
+    if c == b'?' {
+        at += 1
+        if at >= end {
+            return None
+        }
+        let v = b[at]
+        if v == b'0' {
+            at += 1
+            return Some(BoolVal(false))
+        }
+        if v == b'1' {
+            at += 1
+            return Some(BoolVal(true))
+        }
+        return None
+    }
+    if c == b'-' || is_digit(c) {
+        let neg = c == b'-'
+        if neg {
+            at += 1
+        }
+        if at >= end || !is_digit(b[at]) {
+            return None
+        }
+        let mut digits: u64 = 0
+        let mut val: i64 = 0
+        let mut is_decimal = false
+        while at < end && is_digit(b[at]) {
+            digits += 1
+            if digits > 15 {
+                return None
+            }
+            let d: i64 = int.widen(b[at] - b'0')
+            val = val * 10 + d
+            at += 1
+        }
+        if at < end && b[at] == b'.' {
+            is_decimal = true
+            if digits > 12 {
+                return None
+            }
+            at += 1
+            let mut frac: u64 = 0
+            while at < end && is_digit(b[at]) {
+                frac += 1
+                if frac > 3 {
+                    return None
+                }
+                at += 1
+            }
+            if frac == 0 {
+                return None
+            }
+        }
+        if is_decimal {
+            return Some(OtherVal)
+        }
+        if neg {
+            return Some(IntVal(0 - val))
+        }
+        return Some(IntVal(val))
+    }
+    if c == b'"' {
+        at += 1
+        while at < end {
+            let ch = b[at]
+            if ch == b'\\' {
+                at += 1
+                if at >= end {
+                    return None
+                }
+                let esc = b[at]
+                if esc != b'"' && esc != b'\\' {
+                    return None
+                }
+                at += 1
+            } else if ch == b'"' {
+                at += 1
+                return Some(OtherVal)
+            } else if ch < 0x20 || ch > 0x7e {
+                return None
+            } else {
+                at += 1
+            }
+        }
+        return None
+    }
+    if c == b':' {
+        at += 1
+        while at < end && b[at] != b':' {
+            let ch = b[at]
+            let ok = is_alpha(ch) || is_digit(ch) || ch == b'+' || ch == b'/' || ch == b'='
+            if !ok {
+                return None
+            }
+            at += 1
+        }
+        if at >= end {
+            return None
+        }
+        at += 1
+        return Some(OtherVal)
+    }
+    if is_alpha(c) || c == b'*' {
+        at += 1
+        while at < end && (is_tchar(b[at]) || b[at] == b':' || b[at] == b'/') {
+            at += 1
+        }
+        return Some(OtherVal)
+    }
+    None
+}
+
+fn skip_key(b: Bytes, mut at: u64, end: u64) -> Option[(u64, u64)] {
+    if at >= end || !is_key_start(b[at]) {
+        return None
+    }
+    let start = at
+    at += 1
+    while at < end && is_key_char(b[at]) {
+        at += 1
+    }
+    Some((start, at))
+}
+
+fn skip_parameters(b: Bytes, mut at: u64, end: u64) -> bool {
+    while at < end && b[at] == b';' {
+        at += 1
+        skip_sp(b, mut at, end)
+        let Some(_) = skip_key(b, mut at, end) else {
+            return false
+        }
+        if at < end && b[at] == b'=' {
+            at += 1
+            let Some(_) = parse_bare_item(b, mut at, end) else {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn skip_inner_list(b: Bytes, mut at: u64, end: u64) -> bool {
+    if at >= end || b[at] != b'(' {
+        return false
+    }
+    at += 1
+    loop {
+        skip_sp(b, mut at, end)
+        if at >= end {
+            return false
+        }
+        if b[at] == b')' {
+            at += 1
+            return skip_parameters(b, mut at, end)
+        }
+        let Some(_) = parse_bare_item(b, mut at, end) else {
+            return false
+        }
+        if !skip_parameters(b, mut at, end) {
+            return false
+        }
+        if at >= end {
+            return false
+        }
+        if b[at] != 0x20 && b[at] != b')' {
+            return false
+        }
+    }
+}
+
+/// Parses an RFC 9218 Priority dictionary onto base. Unknown or out-of-range parameters
+/// are ignored; syntax errors leave base unchanged (RFC 9218 §4, RFC 8941 §4.2.2).
+pub fn parse_onto(input: Bytes, base: Priority) -> Priority {
+    let mut end = list.len(input)
+    let mut at: u64 = 0
+    skip_ows(input, mut at, end)
+    while end > at && is_ows(input[end - 1]) {
+        end -= 1
+    }
+    if at == end {
+        return base
+    }
+    let mut u_seen = false
+    let mut u_val: Option[u8] = None
+    let mut i_seen = false
+    let mut i_val: Option[bool] = None
+    loop {
+        let Some((k0, k1)) = skip_key(input, mut at, end) else {
+            return base
+        }
+        let klen = k1 - k0
+        let key_u = klen == 1 && input[k0] == b'u'
+        let key_i = klen == 1 && input[k0] == b'i'
+        if at < end && input[at] == b'=' {
+            at += 1
+            if at >= end {
+                return base
+            }
+            if input[at] == b'(' {
+                if !skip_inner_list(input, mut at, end) {
+                    return base
+                }
+                if key_u {
+                    u_seen = true
+                    u_val = None
+                } else if key_i {
+                    i_seen = true
+                    i_val = None
+                }
+            } else {
+                let Some(val) = parse_bare_item(input, mut at, end) else {
+                    return base
+                }
+                if !skip_parameters(input, mut at, end) {
+                    return base
+                }
+                if key_u {
+                    u_seen = true
+                    match val {
+                        IntVal(v) if v >= 0 && v <= 7 => {
+                            u_val = Some(int.narrow(v))
+                        },
+                        _ => {
+                            u_val = None
+                        },
+                    }
+                } else if key_i {
+                    i_seen = true
+                    match val {
+                        BoolVal(flag) => {
+                            i_val = Some(flag)
+                        },
+                        _ => {
+                            i_val = None
+                        },
+                    }
+                }
+            }
+        } else {
+            // Bare key has boolean true value in RFC 8941 §3.2.
+            if !skip_parameters(input, mut at, end) {
+                return base
+            }
+            if key_i {
+                i_seen = true
+                i_val = Some(true)
+            } else if key_u {
+                u_seen = true
+                u_val = None
+            }
+        }
+        skip_ows(input, mut at, end)
+        if at == end {
+            break
+        }
+        if input[at] != b',' {
+            return base
+        }
+        at += 1
+        skip_ows(input, mut at, end)
+        if at == end {
+            return base
+        }
+    }
+    let urgency = if u_seen {
+        match u_val {
+            Some(u) => u,
+            None => base.urgency,
+        }
+    } else {
+        base.urgency
+    }
+    let incremental = if i_seen {
+        match i_val {
+            Some(flag) => flag,
+            None => base.incremental,
+        }
+    } else {
+        base.incremental
+    }
+    Priority(urgency, incremental)
+}
+
+/// Parses an RFC 9218 Priority dictionary starting from default() (u=3, i=?0).
+pub fn parse(input: Bytes) -> Priority {
+    parse_onto(input, default())
+}
+
+// ---------------------------------------------------------------------------------------
+// H2O high/low urgency scheduler: 8 urgency buckets, each split into high (non-incremental,
+// ascending stream id to completion) and low (incremental, round-robin FIFO).
+const NONE: u32 = 0xffffffff
+
+type Bucket: key {
+    head: u32,
+    tail: u32
+}
+
+type Node: key {
+    id: u64,
+    urgency: u8,
+    incremental: bool,
+    prev: u32,
+    next: u32
+}
+
+/// RFC 9218 DATA scheduler. Holds 0 heap bytes when empty and shrinks back to empty when
+/// the last active stream is deactivated.
+pub opaque type Scheduler: send {
+    buckets: Inline[Bucket, 16],
+    smallest_urgency: u8,
+    count: u64,
+    nodes: List[Node]
+}
+
+fn empty_buckets() -> Inline[Bucket, 16] {
+    let e = Bucket(head: NONE, tail: NONE)
+    [e, e, e, e, e, e, e, e, e, e, e, e, e, e, e, e]
+}
+
+fn bucket_index(urgency: u8, incremental: bool) -> u64 {
+    let u: u64 = int.widen(urgency)
+    let base = u * 2
+    if incremental {
+        base + 1
+    } else {
+        base
+    }
+}
+
+/// An empty scheduler (0 heap bytes).
+pub fn scheduler() -> Scheduler {
+    Scheduler(buckets: empty_buckets(), smallest_urgency: 8, count: 0, nodes: list.new())
+}
+
+/// The logical heap charge of holding capacity active streams simultaneously.
+pub fn scheduler_charge(capacity: u64) -> u64 {
+    option.unwrap(charge.seq(bytes[Node], capacity))
+}
+
+pub fn is_empty(s: Scheduler) -> bool {
+    s.count == 0
+}
+
+pub fn len(s: Scheduler) -> u64 {
+    s.count
+}
+
+fn find_node(s: Scheduler, id: u64) -> Option[u64] {
+    for i in 0u64 .. list.len(s.nodes) {
+        if s.nodes[i].id == id {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn link_node(mut s: Scheduler, idx: u64) {
+    let node = s.nodes[idx]
+    let bi = bucket_index(node.urgency, node.incremental)
+    let id32: u32 = int.narrow(idx)
+    if !node.incremental {
+        // Non-incremental (high): keep ascending stream id order.
+        let mut cur = s.buckets[bi].tail
+        while cur != NONE && s.nodes[int.widen(cur)].id > node.id {
+            cur = s.nodes[int.widen(cur)].prev
+        }
+        if cur == NONE {
+            let old_head = s.buckets[bi].head
+            s.nodes[idx].prev = NONE
+            s.nodes[idx].next = old_head
+            if old_head != NONE {
+                s.nodes[int.widen(old_head)].prev = id32
+            } else {
+                s.buckets[bi].tail = id32
+            }
+            s.buckets[bi].head = id32
+        } else {
+            let after = s.nodes[int.widen(cur)].next
+            s.nodes[idx].prev = cur
+            s.nodes[idx].next = after
+            s.nodes[int.widen(cur)].next = id32
+            if after != NONE {
+                s.nodes[int.widen(after)].prev = id32
+            } else {
+                s.buckets[bi].tail = id32
+            }
+        }
+    } else {
+        // Incremental (low): FIFO tail append for round-robin interleaving.
+        let old_tail = s.buckets[bi].tail
+        s.nodes[idx].prev = old_tail
+        s.nodes[idx].next = NONE
+        if old_tail != NONE {
+            s.nodes[int.widen(old_tail)].next = id32
+        } else {
+            s.buckets[bi].head = id32
+        }
+        s.buckets[bi].tail = id32
+    }
+    if node.urgency < s.smallest_urgency {
+        s.smallest_urgency = node.urgency
+    }
+}
+
+fn update_smallest(mut s: Scheduler, changed: u8) {
+    if s.smallest_urgency < changed {
+        return
+    }
+    let mut u: u64 = int.widen(changed)
+    while u < URGENCY_LEVELS {
+        if s.buckets[u * 2].head != NONE || s.buckets[u * 2 + 1].head != NONE {
+            s.smallest_urgency = int.narrow(u)
+            return
+        }
+        u += 1
+    }
+    s.smallest_urgency = 8
+}
+
+fn unlink_node(mut s: Scheduler, idx: u64) {
+    let node = s.nodes[idx]
+    let bi = bucket_index(node.urgency, node.incremental)
+    if node.prev != NONE {
+        s.nodes[int.widen(node.prev)].next = node.next
+    } else {
+        s.buckets[bi].head = node.next
+    }
+    if node.next != NONE {
+        s.nodes[int.widen(node.next)].prev = node.prev
+    } else {
+        s.buckets[bi].tail = node.prev
+    }
+    s.nodes[idx].prev = NONE
+    s.nodes[idx].next = NONE
+    update_smallest(mut s, node.urgency)
+}
+
+/// Marks id active with prio, or updates its priority if already active.
+pub fn activate(mut s: Scheduler, id: u64, prio: Priority) {
+    let p = priority(prio.urgency, prio.incremental)
+    if let Some(idx) = find_node(s, id) {
+        if s.nodes[idx].urgency == p.urgency && s.nodes[idx].incremental == p.incremental {
+            return
+        }
+        unlink_node(mut s, idx)
+        s.nodes[idx].urgency = p.urgency
+        s.nodes[idx].incremental = p.incremental
+        link_node(mut s, idx)
+        return
+    }
+    let idx = list.len(s.nodes)
+    list.push(mut s.nodes, Node(id, urgency: p.urgency, incremental: p.incremental, prev: NONE,
+        next: NONE))
+    s.count += 1
+    link_node(mut s, idx)
+}
+
+/// Updates the priority of id if it is currently active; no-op otherwise.
+pub fn set_priority(mut s: Scheduler, id: u64, prio: Priority) {
+    let Some(idx) = find_node(s, id) else {
+        return
+    }
+    let p = priority(prio.urgency, prio.incremental)
+    if s.nodes[idx].urgency == p.urgency && s.nodes[idx].incremental == p.incremental {
+        return
+    }
+    unlink_node(mut s, idx)
+    s.nodes[idx].urgency = p.urgency
+    s.nodes[idx].incremental = p.incremental
+    link_node(mut s, idx)
+}
+
+/// Removes id from the active set; shrinks storage back to empty when count reaches 0.
+pub fn deactivate(mut s: Scheduler, id: u64) {
+    let Some(idx) = find_node(s, id) else {
+        return
+    }
+    unlink_node(mut s, idx)
+    let last = list.len(s.nodes) - 1
+    if idx != last {
+        let moved = s.nodes[last]
+        let idx32: u32 = int.narrow(idx)
+        let bi = bucket_index(moved.urgency, moved.incremental)
+        s.nodes[idx] = moved
+        if moved.prev != NONE {
+            s.nodes[int.widen(moved.prev)].next = idx32
+        } else {
+            s.buckets[bi].head = idx32
+        }
+        if moved.next != NONE {
+            s.nodes[int.widen(moved.next)].prev = idx32
+        } else {
+            s.buckets[bi].tail = idx32
+        }
+    }
+    list.truncate(mut s.nodes, last)
+    s.count -= 1
+    if s.count == 0 {
+        s.nodes = list.new()
+        s.smallest_urgency = 8
+    }
+}
+
+/// Returns the next stream id to schedule without rotating.
+pub fn peek(s: Scheduler) -> Option[u64] {
+    if s.count == 0 || s.smallest_urgency >= 8 {
+        return None
+    }
+    let u: u64 = int.widen(s.smallest_urgency)
+    let high = s.buckets[u * 2].head
+    if high != NONE {
+        return Some(s.nodes[int.widen(high)].id)
+    }
+    let low = s.buckets[u * 2 + 1].head
+    if low != NONE {
+        return Some(s.nodes[int.widen(low)].id)
+    }
+    None
+}
+
+/// Returns the next stream id to send DATA for. Non-incremental streams stay at the front
+/// of high until deactivated; incremental streams rotate to the back of low for round-robin.
+pub fn next(mut s: Scheduler) -> Option[u64] {
+    if s.count == 0 || s.smallest_urgency >= 8 {
+        return None
+    }
+    let u: u64 = int.widen(s.smallest_urgency)
+    let high = s.buckets[u * 2].head
+    if high != NONE {
+        return Some(s.nodes[int.widen(high)].id)
+    }
+    let bi = u * 2 + 1
+    let low = s.buckets[bi].head
+    if low == NONE {
+        return None
+    }
+    let idx: u64 = int.widen(low)
+    let id = s.nodes[idx].id
+    // Rotate head to tail when multiple incremental streams share this urgency.
+    if s.buckets[bi].tail != low {
+        let next_head = s.nodes[idx].next
+        let old_tail = s.buckets[bi].tail
+        s.buckets[bi].head = next_head
+        s.nodes[int.widen(next_head)].prev = NONE
+        s.nodes[idx].prev = old_tail
+        s.nodes[idx].next = NONE
+        s.nodes[int.widen(old_tail)].next = low
+        s.buckets[bi].tail = low
+    }
+    Some(id)
+}
+
+/// Empties the scheduler and releases its node buffer.
+pub fn clear(mut s: Scheduler) {
+    s.buckets = empty_buckets()
+    s.smallest_urgency = 8
+    s.count = 0
+    s.nodes = list.new()
+}

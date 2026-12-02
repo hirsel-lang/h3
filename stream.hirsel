@@ -1,0 +1,225 @@
+pub type Pull = Got(u64) | More | Ended
+
+/// Read one varint onto buf, one byte at a time until its first byte gives its length.
+pub fn pull_varint(mut e: quic.Endpoint, c: quic.ConnectionHandle, id: quic.StreamId,
+    mut buf: Bytes) -> Pull {
+    loop {
+        let have = list.len(buf)
+        let need = if have == 0 {
+            1u64
+        } else {
+            quic.codec.varint_wire_len(buf[0])
+        }
+        if have > 0 && have == need {
+            let mut at = 0u64
+            return match wire.read_varint(buf, mut at, have) {
+                Some(v) => Got(v),
+                None => Ended,
+            }
+        }
+        let mut more: Bytes = list.with_capacity(need - have)
+        let fin = match quic.read(mut e, c, id, mut more) {
+            Ok(fin) => fin,
+            Error(_) => return Ended,
+        }
+        list.append(mut buf, more)
+        if list.len(more) == 0 {
+            if fin {
+                return Ended
+            }
+            return More
+        }
+    }
+}
+
+/// Read what a stream holds onto buf, up to buf's capacity; returns whether it ended.
+pub fn read_more(mut e: quic.Endpoint, c: quic.ConnectionHandle, id: quic.StreamId,
+    mut buf: Bytes) -> Result[bool, quic.QuicError] {
+    loop {
+        if list.len(buf) >= list.capacity(buf) {
+            return Ok(false)
+        }
+        let before = list.len(buf)
+        let fin = quic.read(mut e, c, id, mut buf)?
+        if fin {
+            return Ok(true)
+        }
+        if list.len(buf) == before {
+            return Ok(false)
+        }
+    }
+}
+
+pub opaque type Reader {
+    varint: Bytes,
+    kind: Option[u64],
+    section: Option[Bytes],
+    skip: u64,
+    data: u64
+}
+
+pub type Fault = StreamFault(u64) | ConnectionFault(u64)
+
+pub type Frame = Headers(Bytes) | Data(u64) | Pending | Finished
+
+/// If an extension has already consumed a frame type while identifying the stream, pass it in
+/// first. The reader stops at frame boundaries and leaves DATA payloads in the QUIC stream.
+pub fn reader(first: Option[u64]) -> Reader {
+    Reader(varint: list.with_capacity(8), kind: first, section: None, skip: 0, data: 0)
+}
+
+/// RFC 9114 §4.1 and §7.2, and RFC 9218 §7.2.
+pub fn forbidden(kind: u64) -> bool {
+    kind == wire.FRAME_SETTINGS || kind == wire.FRAME_GOAWAY || kind == wire.FRAME_MAX_PUSH_ID ||
+        kind == wire.FRAME_CANCEL_PUSH || kind == wire.FRAME_PUSH_PROMISE || kind ==
+        wire.FRAME_PRIORITY_UPDATE || kind == wire.FRAME_PRIORITY_UPDATE_PUSH ||
+        wire.reserved_frame(kind)
+}
+
+pub fn next(mut r: Reader, mut e: quic.Endpoint, c: quic.ConnectionHandle, id: quic.StreamId,
+    max_headers: u64, scratch: u64, extension_signal: Option[u64]) -> Result[Frame, Fault] {
+    if r.data > 0 {
+        return Ok(Data(r.data))
+    }
+    loop {
+        if let Some(take held) = replace(mut r.section, None) {
+            let mut section = take held
+            let ended = read_more(mut e, c, id, mut section) ?=> |_| StreamFault(
+                wire.H3_REQUEST_INCOMPLETE)
+            if list.len(section) == list.capacity(section) {
+                return Ok(Headers(take section))
+            }
+            if ended {
+                return Error(ConnectionFault(wire.H3_FRAME_ERROR))
+            }
+            r.section = Some(take section)
+            return Ok(Pending)
+        }
+        if r.skip > 0 {
+            let mut discard: Bytes = list.with_capacity(order.min(r.skip, order.max(1, scratch)))
+            let ended = read_more(mut e, c, id, mut discard) ?=> |_| StreamFault(
+                wire.H3_REQUEST_INCOMPLETE)
+            r.skip -= list.len(discard)
+            if r.skip == 0 {
+                continue
+            }
+            if ended {
+                return Error(ConnectionFault(wire.H3_FRAME_ERROR))
+            }
+            if list.len(discard) == 0 {
+                return Ok(Pending)
+            }
+            continue
+        }
+        if r.kind == None {
+            match pull_varint(mut e, c, id, mut r.varint) {
+                Got(kind) => {
+                    r.kind = Some(kind)
+                    list.clear(mut r.varint)
+                },
+                More => return Ok(Pending),
+                Ended => {
+                    if list.len(r.varint) == 0 {
+                        return Ok(Finished)
+                    }
+                    return Error(ConnectionFault(wire.H3_FRAME_ERROR))
+                },
+            }
+        }
+        let length = match pull_varint(mut e, c, id, mut r.varint) {
+            Got(n) => n,
+            More => return Ok(Pending),
+            Ended => return Error(ConnectionFault(wire.H3_FRAME_ERROR)),
+        }
+        let kind = option.unwrap(r.kind)
+        r.kind = None
+        list.clear(mut r.varint)
+        if forbidden(kind) || extension_signal == Some(kind) {
+            return Error(ConnectionFault(wire.H3_FRAME_UNEXPECTED))
+        }
+        if kind == wire.FRAME_HEADERS {
+            if length > max_headers {
+                return Error(StreamFault(wire.H3_MESSAGE_ERROR))
+            }
+            r.section = Some(list.with_capacity(length))
+        } else if kind == wire.FRAME_DATA {
+            r.data = length
+            return Ok(Data(length))
+        } else {
+            r.skip = length
+        }
+    }
+}
+
+/// Append DATA bytes, bounded by the current frame and the space left in out.
+pub fn read_data(mut r: Reader, mut e: quic.Endpoint, c: quic.ConnectionHandle, id: quic.StreamId,
+    mut out: Bytes) -> Result[u64, Fault] {
+    let have = list.len(out)
+    let room = list.capacity(out) - have
+    let mut ended = false
+    if room > r.data {
+        let mut tail: Bytes = list.with_capacity(r.data)
+        ended = read_more(mut e, c, id, mut tail) ?=> |_| StreamFault(wire.H3_REQUEST_INCOMPLETE)
+        list.append(mut out, tail)
+    } else {
+        ended = read_more(mut e, c, id, mut out) ?=> |_| StreamFault(wire.H3_REQUEST_INCOMPLETE)
+    }
+    let n = list.len(out) - have
+    r.data -= n
+    if ended && r.data > 0 {
+        return Error(ConnectionFault(wire.H3_FRAME_ERROR))
+    }
+    Ok(n)
+}
+
+pub fn headers(fields: List[qpack.Field]) -> Bytes {
+    let mut section: Bytes = list.new()
+    qpack.encode_section(fields, mut section)
+    wire.frame(wire.FRAME_HEADERS, section)
+}
+
+pub fn refuse(mut e: quic.Endpoint, c: quic.ConnectionHandle, id: quic.StreamId, code: u64) {
+    let _ = quic.reset(mut e, c, id, code, 0)
+    let _ = quic.stop(mut e, c, id, code)
+}
+
+pub opaque type SharedWrite {
+    head: Bytes,
+    at: u64,
+    body: quic.PayloadSlice,
+    fin: bool
+}
+
+/// Prepare a DATA frame. Only its varint header is allocated here.
+pub fn shared_data(take body: quic.PayloadSlice, fin: bool) -> SharedWrite {
+    let mut head: Bytes = list.with_capacity(16)
+    wire.write_head(wire.FRAME_DATA, quic.payload_len(body), mut head)
+    SharedWrite(head: take head, at: 0, body: take body, fin: fin)
+}
+
+/// True when handed to QUIC in full. A short write keeps its original shared backing and
+/// resumes from Writable. FIN is queued with the last slice.
+pub fn write_shared(mut w: SharedWrite, mut e: quic.Endpoint, c: quic.ConnectionHandle,
+    id: quic.StreamId) -> Result[bool, quic.QuicError] {
+    if w.at < list.len(w.head) {
+        let n = quic.write(mut e, c, id, list.slice(w.head, w.at, list.len(w.head)), false)?
+        w.at += n
+        if w.at < list.len(w.head) {
+            return Ok(false)
+        }
+    }
+    let body = quic.payload_share(w.body)
+    if quic.write_shared(mut e, c, id, take body, w.fin)? {
+        return Ok(true)
+    }
+    let body2 = quic.payload_share(w.body)
+    let n = quic.write_shared_prefix(mut e, c, id, take body2, w.fin)?
+    if n == quic.payload_len(w.body) {
+        return Ok(true)
+    }
+    if n > 0 {
+        let body3 = quic.payload_share(w.body)
+        w.body = option.unwrap(quic.payload_trim_front(take body3, n))
+    }
+    Ok(false)
+}

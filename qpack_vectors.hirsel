@@ -1,0 +1,50 @@
+pkg fn literal_section(fields: List[Field], huffman: bool) -> Bytes {
+    let mut out: Bytes = list.with_capacity(32)
+    write_field_prefix(0, 0, 0, mut out)
+    for f in fields {
+        write_static_field(f, huffman, mut out)
+    }
+    take out
+}
+
+pkg fn example_inserts(cap: u64, fields: List[Field]) -> Bytes {
+    let mut out: Bytes = list.new()
+    if cap != 0 {
+        field_coding.write_prefixed(cap, 5, 0x20, mut out)
+    }
+    for f in fields {
+        let (_, static_name) = find_static(f.name, f.value)
+        write_insert(f, static_name, None, false, mut out)
+    }
+    take out
+}
+
+pkg fn example_indices(cap: u64, required: u64, base: u64, indices: List[u64]) -> Bytes {
+    let mut out: Bytes = list.new()
+    write_field_prefix(required, base, cap, mut out)
+    for i in indices {
+        write_index(base, i, mut out)
+    }
+    take out
+}
+
+pkg fn example_b4(cap: u64) -> Bytes {
+    let mut out: Bytes = list.new()
+    write_field_prefix(4, 4, cap, mut out)
+    write_index(4, 3, mut out)
+    write_static_field(Field(name: b":path", value: b"/"), false, mut out)
+    write_index(4, 2, mut out)
+    take out
+}
+
+pkg fn example_duplicate(rel: u64) -> Bytes {
+    let mut out: Bytes = list.new()
+    field_coding.write_prefixed(rel, 5, 0, mut out)
+    take out
+}
+
+pkg fn example_reuse_name(f: Field, rel: u64) -> Bytes {
+    let mut out: Bytes = list.new()
+    write_insert(f, None, Some(rel), false, mut out)
+    take out
+}

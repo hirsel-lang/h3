@@ -1,0 +1,72 @@
+fn field(name: Bytes, value: Bytes) -> h3.qpack.Field {
+    h3.qpack.Field(name: clone(name), value: clone(value))
+}
+
+fn fields(n: u64) -> List[h3.qpack.Field] {
+    let mut path = string.from("/static/module-")
+    string.push_u64(mut path, n)
+    string.push(mut path, ".mjs")
+    let mut out: List[h3.qpack.Field] = list.with_capacity(15)
+    list.push(mut out, field(b":method", b"GET"))
+    list.push(mut out, field(b":scheme", b"https"))
+    list.push(mut out, field(b":authority", b"example.test"))
+    list.push(mut out, field(b":path", string.as_bytes(path)))
+    list.push(mut out, field(b"accept", b"*/*"))
+    list.push(mut out, field(b"accept-encoding", b"gzip, deflate, br"))
+    list.push(mut out, field(b"accept-language", b"en-US,en;q=0.9"))
+    list.push(mut out, field(b"user-agent",
+        b"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"))
+    list.push(mut out, field(b"sec-ch-ua",
+        b"\"Browser\";v=\"141\", \"Chromium\";v=\"141\", \"Not.A/Brand\";v=\"24\""))
+    list.push(mut out, field(b"sec-ch-ua-mobile", b"?0"))
+    list.push(mut out, field(b"sec-ch-ua-platform", b"\"Linux\""))
+    list.push(mut out, field(b"sec-fetch-dest", b"script"))
+    list.push(mut out, field(b"sec-fetch-mode", b"cors"))
+    list.push(mut out, field(b"sec-fetch-site", b"same-origin"))
+    list.push(mut out, field(b"referer", b"https://example.test/"))
+    take out
+}
+
+fn upstream_bytes(cap: u64) -> (u64, u64) {
+    let mut enc = result.unwrap(h3.qpack.encoder(cap, cap, 16, 168))
+    let mut dec = result.unwrap(h3.qpack.decoder(cap, 16))
+    let mut header_bytes = 0u64
+    let mut instruction_bytes = 0u64
+    for i in 0u64 .. 168 {
+        let id = i * 4
+        let request = fields(i)
+        let mut instructions: Bytes = list.new()
+        let mut section: Bytes = list.new()
+        result.unwrap(h3.qpack.encode(mut enc, id, request, mut instructions, mut section))
+        assert(result.unwrap(h3.qpack.receive_encoder(mut dec, instructions)) == list.len(
+            instructions))
+        let mut decoded: List[h3.qpack.Field] = list.new()
+        let mut feedback: Bytes = list.new()
+        if let Ok(Decoded) = h3.qpack.decode(mut dec, id, section, 32768, mut decoded,
+            mut feedback) {} else {
+            fail("encoder instructions precede each field section")
+        }
+        assert(decoded == request)
+        assert(result.unwrap(h3.qpack.receive_decoder(mut enc, feedback)) == list.len(feedback))
+        header_bytes += list.len(section) + h3.wire.varint_len(list.len(section)) + 1
+        instruction_bytes += list.len(instructions)
+    }
+    (header_bytes, instruction_bytes)
+}
+
+pub fn main(out: Stdout) -> Result[(), Exit] waits {
+    for cap in[0u64, 4096u64] {
+        let (headers, instructions) = upstream_bytes(cap)
+        let mut row = string.from("capacity ")
+        string.push_u64(mut row, cap)
+        string.push(mut row, " HEADERS bytes ")
+        string.push_u64(mut row, headers)
+        string.push(mut row, " encoder bytes ")
+        string.push_u64(mut row, instructions)
+        string.push(mut row, " total ")
+        string.push_u64(mut row, headers + instructions)
+        string.push(mut row, "\n")
+        result.unwrap(stdout.write(out, row))
+    }
+    Ok(())
+}
