@@ -12,7 +12,16 @@ On the server, call `h3.release` once the handler finishes, including after a
 cancellation. Stream closure alone cannot replenish a handler's slot.
 
 Call `h3.begin_shutdown` to send the first GOAWAY, then `h3.finish_shutdown` to
-send the final request cutoff. Already admitted exchanges can drain.
+send the final request cutoff. Use `h3.quiescent` to check when the request
+exchanges have drained. If a response fails partway through, call
+`h3.reset_stream` to discard queued response bytes and reset the stream.
+
+Call `h3.set_default_priority` when applying a route's priority. It preserves
+any PRIORITY_UPDATE the client sent, including one received before its request
+headers. Read the effective priority with `h3.stream_priority`.
+
+A server advertises and accepts Extended CONNECT only when
+`h3.Limits.enable_connect_protocol` is true. It defaults to false.
 
 The caller supplies limits through `h3.Limits`. The defaults allow 32 KiB of
 decoded fields, 64 KiB of encoded fields, 1 KiB of SETTINGS, 256 bytes per

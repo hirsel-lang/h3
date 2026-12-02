@@ -201,13 +201,13 @@ pub fn critical(p: PeerStreams, id: quic.StreamId) -> Option[u64] noalloc {
     None
 }
 
-pub fn local_preludes(max_field: u64, capacity: u64, blocked: u64, connect: bool, extras: List[(u64,
-    u64)]) -> List[Bytes] {
+pub fn local_preludes(max_field: u64, capacity: u64, blocked: u64, enable_connect_protocol: bool,
+    extras: List[(u64, u64)]) -> List[Bytes] {
     let mut pairs: List[(u64, u64)] = list.new()
     list.push(mut pairs, (wire.SETTINGS_QPACK_MAX_TABLE_CAPACITY, capacity))
     list.push(mut pairs, (wire.SETTINGS_QPACK_BLOCKED_STREAMS, blocked))
     list.push(mut pairs, (wire.SETTINGS_MAX_FIELD_SECTION_SIZE, max_field))
-    if connect {
+    if enable_connect_protocol {
         list.push(mut pairs, (wire.SETTINGS_ENABLE_CONNECT_PROTOCOL, 1))
     }
     list.append(mut pairs, extras)

@@ -25,8 +25,9 @@ fn identity() -> quic.handshake.Identity {
     }
     list.push(mut scalar, 3)
     let mut point: Bytes = list.with_capacity(65)
-    let key = result.unwrap(secret.sign_key(P256, provide.random_tape(take scalar), "sign(p256)",
-        mut point))
+    let signing = result.unwrap(secret.sign_key(P256, provide.random_tape(take scalar),
+        "tls_serve sign(p256)", mut point))
+    let key = result.unwrap(secret.narrow(signing, "tls_serve"))
     let mut chain: List[Bytes] = list.with_capacity(1)
     list.push(mut chain, cert_old())
     let id: quic.handshake.Identity = Identity(chain: take chain, key: take key, alg: P256)
@@ -46,7 +47,7 @@ fn init_side(take q: quic.Endpoint) -> Side {
 }
 
 fn peers() -> (Side, Side) {
-    let profile = quic.ListenerProfile(identity: identity(), transport: transport())
+    let profile = quic.ListenerProfile(identity: Some(identity()), transport: transport())
     let mut profiles: List[quic.ListenerProfile] = list.with_capacity(1)
     list.push(mut profiles, take profile)
     let server = result.unwrap(quic.endpoint(provide.random(17), config(), take profiles))
@@ -101,8 +102,11 @@ fn settle(mut client: Side, mut server: Side, now: u64) {
 }
 
 fn connected(mut side: Side, client: bool) {
-    side.h = Some(result.unwrap(h3.start(mut side.q, option.unwrap(side.handle), client,
-        h3.defaults())))
+    connected_with_limits(mut side, client, h3.defaults())
+}
+
+fn connected_with_limits(mut side: Side, client: bool, limits: h3.Limits) {
+    side.h = Some(result.unwrap(h3.start(mut side.q, option.unwrap(side.handle), client, limits)))
 }
 
 fn raw_control(mut side: Side) -> quic.StreamId {
@@ -310,6 +314,13 @@ fn priority_order(early: bool) -> List[quic.StreamId] {
     if early {
         raw_send(mut client, control, update, false)
         settle(mut client, mut server, 1000000)
+        if let Some(conn) = view server.h {
+            assert(h3.has_priority_update(conn, b))
+            assert(h3.stream_priority(conn, b) == Some(absprio.priority(0, false)))
+            assert(h3.stream_priority(conn, a) == None)
+        } else {
+            fail("missing server")
+        }
     }
     let mut fields = get()
     list.push(mut fields, f(b"priority", b"u=2"))
@@ -321,6 +332,20 @@ fn priority_order(early: bool) -> List[quic.StreamId] {
     if !early {
         raw_send(mut client, control, update, false)
         settle(mut client, mut server, 3000000)
+    }
+    if let Some(mut conn) = server.h {
+        assert(!h3.has_priority_update(conn, a))
+        assert(h3.stream_priority(conn, a) == Some(absprio.priority(2, false)))
+        assert(h3.has_priority_update(conn, b))
+        let route = if early {
+            absprio.priority(1, false)
+        } else {
+            absprio.priority(0, false)
+        }
+        result.unwrap(h3.set_default_priority(mut conn, mut server.q, a, route))
+        result.unwrap(h3.set_default_priority(mut conn, mut server.q, b, absprio.priority(7, true)))
+        assert(h3.stream_priority(conn, a) == Some(route))
+        assert(h3.stream_priority(conn, b) == Some(absprio.priority(0, false)))
     }
     list.clear(mut client.raw)
     answer(mut server, a, 200, list.new(), true)
@@ -344,6 +369,7 @@ fn priority_update_overrides_header_in_both_arrival_orders() -> Result[(), ()] {
     list.push(mut expected, StreamId(4))
     list.push(mut expected, StreamId(0))
     assert(priority_order(true) == expected)
+    list.reverse(mut expected)
     assert(priority_order(false) == expected)
     Ok(())
 }
@@ -419,7 +445,9 @@ fn extended_connect_refuses_websocket_and_accepts_webtransport() -> Result[(), (
     let mut server = take s0
     settle(mut client, mut server, 1)
     connected(mut client, true)
-    connected(mut server, false)
+    let mut limits = h3.defaults()
+    limits.enable_connect_protocol = true
+    connected_with_limits(mut server, false, limits)
     settle(mut client, mut server, 1000000)
     let ws = connect_fields(b"websocket", b"/ws")
     if let Some(mut conn) = client.h {
@@ -672,5 +700,104 @@ fn h3_handler_work_stays_bounded_under_reset_floods() -> Result[(), ()] {
         }
         settle(mut client, mut server, now)
     }
+    Ok(())
+}
+
+fn server_connect_setting(mut client: Side) -> Option[u64] {
+    let c = option.unwrap(client.handle)
+    // The first server-initiated unidirectional stream is the control stream.
+    let mut input: Bytes = list.with_capacity(128)
+    assert(!result.unwrap(quic.read(mut client.q, c, StreamId(3), mut input)))
+    let mut at = 0u64
+    let end = list.len(input)
+    assert(wire.read_varint(input, mut at, end) == Some(0u64))
+    let head = option.unwrap(wire.read_head(input, at, end))
+    assert(head.kind == 4 && at + head.head + head.len == end)
+    let settings = result.unwrap(wire.read_settings(input, at + head.head, end))
+    wire.setting(settings, 8)
+}
+
+/// RFC 9220 sends setting 8 with value 1 only when enabled. The same choice
+/// controls whether a raw WebTransport CONNECT reaches a handler.
+@test
+fn extended_connect_setting_controls_wire_and_admission() -> Result[(), ()] {
+    for enabled in[false, true] {
+        let (c0, s0) = peers()
+        let mut client = take c0
+        let mut server = take s0
+        settle(mut client, mut server, 1)
+        let mut limits = h3.defaults()
+        limits.enable_connect_protocol = enabled
+        connected_with_limits(mut server, false, limits)
+        let _ = raw_control(mut client)
+        settle(mut client, mut server, 1000000)
+        let advertised: Option[u64] = if enabled {
+            Some(1)
+        } else {
+            None
+        }
+        assert(server_connect_setting(mut client) == advertised)
+        let id = result.unwrap(quic.open(mut client.q, option.unwrap(client.handle), true))
+        raw_send(mut client, id, stream.headers(connect_fields(b"webtransport", b"/wt")), false)
+        settle(mut client, mut server, 2000000)
+        assert(list.len(server.events) == 1)
+        if enabled {
+            if let Requested(stream, req) = server.events[0] {
+                assert(stream == id && req.protocol == Some(b"webtransport"))
+            } else {
+                fail("enabled Extended CONNECT did not reach a handler")
+            }
+            release_slot(mut server, id)
+        } else {
+            assert(received_reset(client, id, 0x10e))
+            let Cancelled(stream, code) = server.events[0] else {
+                fail("disabled Extended CONNECT reached a handler")
+            }
+            assert(stream == id && code == 0x10e)
+        }
+    }
+    Ok(())
+}
+
+/// A reset frees a flow-blocked frame prefix so the next response can use the same
+/// queue budget. The client sees the supplied reset code and none of the abandoned response.
+@test
+fn reset_exchange_frees_prefix_capacity_and_allows_drain() -> Result[(), ()] {
+    let (c0, s0) = peers()
+    let mut client = take c0
+    let mut server = take s0
+    settle(mut client, mut server, 1)
+    connected(mut client, true)
+    let mut limits = h3.defaults()
+    limits.queued_prefix_bytes = 17000
+    connected_with_limits(mut server, false, limits)
+    let id = client_get(mut client)
+    settle(mut client, mut server, 1000000)
+    // Tilde is longer than eight bits in the Huffman table, so QPACK writes
+    // this value literally. QUIC permits only 8,192 bytes on each stream.
+    let mut value: Bytes = list.with_capacity(16000)
+    list.fill(mut value, 16000, b'~')
+    let fields = list_f1(f(b"x-padding", value))
+    answer(mut server, id, 200, fields, false)
+    if let Some(mut conn) = server.h {
+        assert(h3.active_exchanges(conn) == 1 && !h3.quiescent(conn))
+        result.unwrap(h3.reset_stream(mut conn, mut server.q, id, 0x102))
+        assert(h3.active_exchanges(conn) == 0 && h3.quiescent(conn))
+        assert(h3.stream_priority(conn, id) == None)
+    } else {
+        fail("missing server")
+    }
+    release_slot(mut server, id)
+    settle(mut client, mut server, 2000000)
+    assert(received_reset(client, id, 0x102))
+    for ev in client.events {
+        if let Responded(stream, _) = ev {
+            assert(stream != id)
+        }
+    }
+    let next = client_get(mut client)
+    settle(mut client, mut server, 3000000)
+    answer(mut server, next, 200, fields, false)
+    release_slot(mut server, next)
     Ok(())
 }
