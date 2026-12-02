@@ -73,12 +73,6 @@ fn is_key_char(c: u8) -> bool noalloc {
     is_lcalpha(c) || is_digit(c) || c == b'_' || c == b'-' || c == b'.' || c == b'*'
 }
 
-fn is_tchar(c: u8) -> bool noalloc {
-    is_alpha(c) || is_digit(c) || c == b'!' || c == b'#' || c == b'$' || c == b'%' || c == b'&' ||
-        c == b'\'' || c == b'*' || c == b'+' || c == b'-' || c == b'.' || c == b'^' || c == b'_' ||
-        c == b'`' || c == b'|' || c == b'~'
-}
-
 fn skip_sp(b: Bytes, mut at: u64, end: u64) noalloc {
     while at < end && b[at] == 0x20 {
         at += 1
@@ -205,7 +199,7 @@ fn parse_bare_item(b: Bytes, mut at: u64, end: u64) -> Option[BareValue] noalloc
     }
     if is_alpha(c) || c == b'*' {
         at += 1
-        while at < end && (is_tchar(b[at]) || b[at] == b':' || b[at] == b'/') {
+        while at < end && (std.http1.token(b[at]) || b[at] == b':' || b[at] == b'/') {
             at += 1
         }
         return Some(OtherVal)
@@ -437,7 +431,7 @@ pub fn scheduler() -> Scheduler noalloc {
 }
 
 /// The logical heap charge of holding capacity active streams simultaneously.
-pub fn scheduler_charge(capacity: u64) -> u64 {
+pub fn scheduler_charge(capacity: u64) -> u64 noalloc {
     option.unwrap(charge.seq(bytes[Node], capacity))
 }
 
@@ -575,17 +569,16 @@ pub fn set_priority(mut s: Scheduler, id: u64, prio: Priority) noalloc {
 }
 
 /// Removes id from the active set; shrinks storage back to empty when count reaches 0.
-pub fn deactivate(mut s: Scheduler, id: u64) {
+pub fn deactivate(mut s: Scheduler, id: u64) noalloc {
     let Some(idx) = find_node(s, id) else {
         return
     }
     unlink_node(mut s, idx)
-    let last = list.len(s.nodes) - 1
-    if idx != last {
-        let moved = s.nodes[last]
+    let _ = list.swap_remove(mut s.nodes, idx)
+    if idx < list.len(s.nodes) {
+        let moved = s.nodes[idx]
         let idx32: u32 = int.narrow(idx)
         let bi = bucket_index(moved.urgency, moved.incremental)
-        s.nodes[idx] = moved
         if moved.prev != NONE {
             s.nodes[int.widen(moved.prev)].next = idx32
         } else {
@@ -597,7 +590,6 @@ pub fn deactivate(mut s: Scheduler, id: u64) {
             s.buckets[bi].tail = idx32
         }
     }
-    list.truncate(mut s.nodes, last)
     s.count -= 1
     if s.count == 0 {
         s.nodes = list.new()

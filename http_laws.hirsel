@@ -405,11 +405,15 @@ fn absprio_scheduler_and_parser_match_rfc_9218() -> Result[(), ()] {
     assert(result.unwrap(bound bytes 0 {
         absprio.next(mut s)
     }) == Some(4u64))
-    absprio.deactivate(mut s, 4)
+    result.unwrap(bound bytes 0 {
+        absprio.deactivate(mut s, 4)
+    })
     assert(result.unwrap(bound bytes 0 {
         absprio.next(mut s)
     }) == Some(8u64))
-    absprio.deactivate(mut s, 8)
+    result.unwrap(bound bytes 0 {
+        absprio.deactivate(mut s, 8)
+    })
     // Incremental streams at urgency 2 interleave round-robin ahead of urgency 5.
     assert(result.unwrap(bound bytes 0 {
         absprio.next(mut s)

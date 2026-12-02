@@ -17,9 +17,7 @@ pub type Response {
 pub type MessageError = Malformed | UnsupportedConnect
 
 fn name_byte(b: u8) -> bool noalloc {
-    (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'!' || b == b'#' || b == b'$' ||
-        b == b'%' || b == b'&' || b == 0x27 || b == b'*' || b == b'+' || b == b'-' || b == b'.' ||
-        b == b'^' || b == b'_' || b == 0x60 || b == b'|' || b == b'~'
+    std.http1.token(b) && (b < b'A' || b > b'Z')
 }
 
 fn valid_name(name: Bytes, start: u64) -> bool noalloc {
@@ -36,7 +34,7 @@ fn valid_name(name: Bytes, start: u64) -> bool noalloc {
 
 fn valid_value(value: Bytes) -> bool noalloc {
     for b in value {
-        if (b < 0x20 && b != 0x09) || b == 0x7f {
+        if !std.http_connection_fields.field_value(b) {
             return false
         }
     }

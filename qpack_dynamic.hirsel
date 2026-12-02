@@ -21,7 +21,7 @@ fn table_index(t: Table, absolute: u64) -> Option[u64] noalloc {
     Some(absolute - first)
 }
 
-fn evict(mut t: Table, target: u64) {
+fn evict(mut t: Table, target: u64) noalloc {
     let mut n = 0u64
     while t.used > target {
         t.used -= field_size(t.entries[n])
@@ -274,7 +274,7 @@ pub opaque type Encoder {
 /// The encoding table starts empty and uses at most capacity and the peer's advertised
 /// maximum. pending_limit bounds the number of unacknowledged dynamic field sections.
 pub fn encoder(peer_capacity: u64, capacity: u64, blocked_limit: u64, pending_limit: u64) -> Result[
-    Encoder, QpackError] {
+    Encoder, QpackError] noalloc {
     if peer_capacity > wire.MAX_VARINT || blocked_limit > wire.MAX_VARINT {
         return Error(EncoderStream)
     }
@@ -412,7 +412,7 @@ pub fn encode(mut e: Encoder, stream: u64, fields: List[Field], mut instructions
 
 /// Read complete decoder stream instructions. Stream Cancellation releases every section on
 /// that stream. Section Acknowledgment releases only its oldest outstanding section.
-pub fn receive_decoder(mut e: Encoder, input: Bytes) -> Result[u64, QpackError] {
+pub fn receive_decoder(mut e: Encoder, input: Bytes) -> Result[u64, QpackError] noalloc {
     let mut at = 0u64
     let end = list.len(input)
     while at < end {

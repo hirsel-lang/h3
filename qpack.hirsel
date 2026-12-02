@@ -163,7 +163,7 @@ fn charge(mut used: u64, add: u64, limit: u64) -> Result[(), QpackError] noalloc
     Ok(())
 }
 
-fn left(used: u64, limit: u64) -> u64 {
+fn left(used: u64, limit: u64) -> u64 noalloc {
     let remaining = limit - used
     remaining - order.min(remaining, FIELD_OVERHEAD)
 }

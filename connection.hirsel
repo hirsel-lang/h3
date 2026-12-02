@@ -142,7 +142,7 @@ fn has_prefix(h: Connection, id: quic.StreamId) -> bool noalloc {
     false
 }
 
-fn forget_prefix(mut h: Connection, id: quic.StreamId) {
+fn forget_prefix(mut h: Connection, id: quic.StreamId) noalloc {
     for i in 0u64 .. list.len(h.prefixes) {
         if h.prefixes[i].id == id {
             let p = list.remove(mut h.prefixes, i)
@@ -331,7 +331,7 @@ fn request_priority(fields: List[qpack.Field]) -> absprio.Priority {
     absprio.default()
 }
 
-fn on_settings(mut h: Connection, settings: wire.Settings) -> Result[(), u64] {
+fn on_settings(mut h: Connection, settings: wire.Settings) -> Result[(), u64] noalloc {
     let max = setting(settings, wire.SETTINGS_QPACK_MAX_TABLE_CAPACITY, 0)
     let blocked = setting(settings, wire.SETTINGS_QPACK_BLOCKED_STREAMS, 0)
     h.encode = qpack.encoder(max, u32_size(h.limits.qpack_table_cap), blocked, u32_size(
@@ -661,12 +661,12 @@ pub fn quiescent(h: Connection) -> bool noalloc {
     active_exchanges(h) == 0
 }
 
-fn clear_exchange(mut h: Connection, k: u64) {
+fn clear_exchange(mut h: Connection, k: u64) noalloc {
     let x = list.remove(mut h.exchanges, k)
     forget_prefix(mut h, x.id)
 }
 
-fn finish_exchange(mut h: Connection, k: u64) {
+fn finish_exchange(mut h: Connection, k: u64) noalloc {
     if h.exchanges[k].tx_done {
         if let End = h.exchanges[k].phase {
             clear_exchange(mut h, k)
