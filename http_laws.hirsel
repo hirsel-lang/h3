@@ -99,7 +99,7 @@ fn pump_h3(mut a: Side, mut b: Side, addr: Addr, now: u64) -> (u64, Result[(), u
     }
     if b.measure {
         for ev in input {
-            if let Readable(c, id) = ev {
+            if let Readable(c: c, s: id, ..) = ev {
                 let size = quic.received(b.q, c, id)
                 let _ = map.insert(mut b.stream_bytes, id, size)
             }
@@ -378,7 +378,7 @@ fn priority_order(early: bool) -> List[quic.StreamId] {
     settle(mut client, mut server, 4000000)
     let mut ids: List[quic.StreamId] = list.new()
     for ev in client.raw {
-        if let Readable(_, id) = ev {
+        if let Readable(s: id, ..) = ev {
             if id == a || id == b {
                 list.push(mut ids, id)
             }

@@ -884,8 +884,8 @@ fn receives(mut h: Connection, mut e: quic.Endpoint, input: List[quic.Event], mu
     let c = h.handle
     for ev in input {
         match ev {
-            Opened(conn, id) if conn == c => opened(mut h, mut e, id)?,
-            Readable(conn, id) if conn == c => {
+            Opened(c: conn, s: id, ..) if conn == c => opened(mut h, mut e, id)?,
+            Readable(c: conn, s: id, ..) if conn == c => {
                 let quic.StreamId(n) = id
                 if n & 2 != 0 {
                     read_uni(mut h, mut e, id, mut events)?
@@ -909,7 +909,8 @@ fn receives(mut h: Connection, mut e: quic.Endpoint, input: List[quic.Event], mu
             },
             Reset(c: conn, s: id, code: code, ..) if conn == c => aborted(mut h, mut e, id, code,
                 mut events)?,
-            Stopped(conn, id, code) if conn == c => aborted(mut h, mut e, id, code, mut events)?,
+            Stopped(c: conn, s: id, code: code, ..) if conn == c => aborted(mut h, mut e, id, code,
+                mut events)?,
             Closed(conn, _) if conn == c => {
                 for x in h.exchanges {
                     list.push(mut events, Cancelled(x.id, wire.H3_REQUEST_CANCELLED))
