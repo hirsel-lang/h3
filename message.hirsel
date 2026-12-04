@@ -73,6 +73,36 @@ fn set_once(mut slot: Option[Bytes], value: Bytes) -> Result[(), MessageError] {
     Ok(())
 }
 
+fn validate_authority(fields: List[qpack.Field], start: u64, scheme: Option[Bytes],
+    authority: Option[Bytes]) -> Result[(), MessageError] {
+    let http = match scheme {
+        Some(s) => std.http1.equal_ascii(s, b"http") || std.http1.equal_ascii(s, b"https"),
+        None => false,
+    }
+    let mut host: Option[u64] = None
+    for i in start .. list.len(fields) {
+        if fields[i].name == b"host" {
+            if host != None || !std.http_connection_fields.valid_authority(fields[i].value) {
+                return Error(Malformed)
+            }
+            host = Some(i)
+        }
+    }
+    if let Some(a) = authority {
+        if (http || scheme == None) && !std.http_connection_fields.valid_authority(a) {
+            return Error(Malformed)
+        }
+        if let Some(i) = host {
+            if !std.http1.equal_ascii(a, fields[i].value) {
+                return Error(Malformed)
+            }
+        }
+    } else if http && host == None {
+        return Error(Malformed)
+    }
+    Ok(())
+}
+
 pub fn request(fields: List[qpack.Field]) -> Result[Request, MessageError] {
     let pseudo = field_prefix(fields)?
     let mut method: Option[Bytes] = None
@@ -116,6 +146,7 @@ pub fn request(fields: List[qpack.Field]) -> Result[Request, MessageError] {
     } else if protocol != None || scheme == None || path == None {
         return Error(Malformed)
     }
+    validate_authority(fields, pseudo, scheme, authority)?
     Ok(Request(method: take m, scheme: take scheme, authority: take authority, path: take path,
         protocol: take protocol, fields: clone(list.slice(fields, pseudo, list.len(fields)))))
 }

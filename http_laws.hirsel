@@ -228,6 +228,93 @@ fn shutdown_two_phase(mut side: Side) {
     }
 }
 
+/// RFC 9114 §4.3.1 and h3spec v0.1.15 case 3. Reject malformed authority
+/// before dispatch while preserving Host-only and non-HTTP requests.
+@test
+fn request_authority_is_validated_before_dispatch() -> Result[(), ()] {
+    let (c0, s0) = peers()
+    let mut client = take c0
+    let mut server = take s0
+    settle(mut client, mut server, 1)
+    connected(mut server, false)
+    let _ = raw_control(mut client)
+    let mut now = 1000000u64
+    let cases: List[(Bytes, Option[Bytes], Option[Bytes], bool, bool)] = [
+        (b"https", None, None, false, false),
+        (b"HTTP", None, None, false, false),
+        (b"https", Some(b""), Some(b"example.test"), false, false),
+        (b"https", Some(b"example.test"), Some(b""), false, false),
+        (b"https", Some(b"example.test"), Some(b"other.test"), false, false),
+        (b"https", Some(b"user@example.test"), None, false, false),
+        (b"https", None, Some(b"example.test /"), false, false),
+        (b"https", None, Some(b"example.test"), true, false),
+        (b"https", Some(b"[::1]:443"), None, false, true),
+        (b"https", None, Some(b"example.test"), false, true),
+        (b"https", Some(b"EXAMPLE.test"), Some(b"example.test"), false, true),
+        (b"mailto", None, None, false, true),
+    ]
+    for (scheme, authority, host, duplicate, valid) in cases {
+        let id = result.unwrap(quic.open(mut client.q, option.unwrap(client.handle), true))
+        let mut fields = get()
+        fields[1] = f(b":scheme", scheme)
+        if let Some(a) = authority {
+            fields[2] = f(b":authority", a)
+        } else {
+            let _ = list.remove(mut fields, 2)
+        }
+        if let Some(h) = host {
+            list.push(mut fields, f(b"host", h))
+            if duplicate {
+                list.push(mut fields, f(b"host", h))
+            }
+        }
+        let encoded = if now == 1000000 {
+            // Pinned h3spec illegalHeader0: static GET, https and /, no authority or Host.
+            wire.frame(wire.FRAME_HEADERS, b"\x00\x00\xd1\xd7\xc1")
+        } else {
+            stream.headers(fields)
+        }
+        raw_send(mut client, id, encoded, true)
+        settle(mut client, mut server, now)
+        now += 1000000
+        if valid {
+            assert(list.len(server.events) == 2)
+            if let Requested(stream, req) = server.events[0] {
+                assert(stream == id && req.authority == authority)
+                if let Some(s) = req.scheme {
+                    assert(s == scheme)
+                } else {
+                    fail("missing request scheme")
+                }
+                if let Some(h) = host {
+                    assert(req.fields == list_f1(f(b"host", h)))
+                }
+            } else {
+                fail("valid authority must reach the handler")
+            }
+            if let Finished(stream) = server.events[1] {
+                assert(stream == id)
+            } else {
+                fail("valid request must finish")
+            }
+            assert(!received_reset(client, id, 0x10e))
+            answer(mut server, id, 200, list.new(), true)
+            release_slot(mut server, id)
+            settle(mut client, mut server, now)
+            now += 1000000
+        } else {
+            assert(list.len(server.events) == 1)
+            let Cancelled(stream, code) = server.events[0] else {
+                fail("malformed authority must be rejected before dispatch")
+            }
+            assert(stream == id && code == 0x10e)
+            assert(received_reset(client, id, 0x10e))
+        }
+        list.clear(mut server.events)
+    }
+    Ok(())
+}
+
 /// RFC 9114 §§4.2 and 4.3.2: a second :status, uppercase field name, connection field,
 /// or pseudo-header after a normal field must reset the request stream.
 @test
