@@ -221,6 +221,21 @@ fn blocked_sections_remain_observable_and_can_be_reset() -> Result[(), ()] {
     assert(!result.unwrap(quic.read(mut client.q, handle, StreamId(11), mut feedback)))
     // Decoder preface, cancel stream 0, insert count increment, ack and cancel stream 4.
     assert(feedback == b"\x03\x40\x01\x84\x44")
+    let abandoned = open_raw(mut client, true)
+    let head = wire.frame(wire.FRAME_HEADERS, b"\x03\x80\xd1\xd7\xc1\x50\x0bexample.com\x10")
+    raw_send(mut client, abandoned, head, false)
+    settle(mut client, mut server, 6000000)
+    check_blocked(server, Some((abandoned, 2)))
+    list.clear(mut server.events)
+    quic.close(mut client.q, handle, 0x100, list.new())
+    settle(mut client, mut server, 7000000)
+    check_blocked(server, None)
+    assert(list.len(server.events) == 1)
+    if let Cancelled(id, code) = server.events[0] {
+        assert(id == abandoned && code == 0x10c)
+    } else {
+        fail("connection close must retire the blocked exchange")
+    }
     Ok(())
 }
 

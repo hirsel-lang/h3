@@ -694,6 +694,13 @@ pub fn active_exchanges(h: Connection) -> u64 noalloc {
     list.len(h.exchanges)
 }
 
+/// Whether the connection tracks this exchange, including a partial request
+/// head accepted after Opened. Openings refused at GOAWAY are absent.
+/// A reset or completion in both directions retires the exchange.
+pub fn has_exchange(h: Connection, id: quic.StreamId) -> bool noalloc {
+    find(h, id) != None
+}
+
 /// Whether all request exchanges have ended or been cancelled.
 pub fn quiescent(h: Connection) -> bool noalloc {
     active_exchanges(h) == 0
@@ -932,6 +939,7 @@ fn receives(mut h: Connection, mut e: quic.Endpoint, input: List[quic.Event], mu
                     list.push(mut events, Cancelled(x.id, wire.H3_REQUEST_CANCELLED))
                 }
                 list.clear(mut h.exchanges)
+                qpack.clear_blocked(mut h.decode)
                 list.clear(mut h.prefaces)
                 list.clear(mut h.prefixes)
                 list.clear(mut h.updates)

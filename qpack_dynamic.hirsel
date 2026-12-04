@@ -151,6 +151,10 @@ pub fn blocked_stream(d: Decoder, index: u64) -> Option[(u64, u64)] noalloc {
     Some(d.blocked[index])
 }
 
+pub fn clear_blocked(mut d: Decoder) noalloc {
+    list.clear(mut d.blocked)
+}
+
 fn blocked_index(d: Decoder, stream: u64) -> Option[u64] noalloc {
     for i in 0u64 .. list.len(d.blocked) {
         if d.blocked[i].0 == stream {

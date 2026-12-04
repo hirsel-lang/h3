@@ -722,6 +722,19 @@ fn goaway_cutoff_admits_below_and_refuses_at_or_above() -> Result[(), ()] {
     // opens the exchange in Head phase before the GOAWAY cutoff is chosen.
     raw_send(mut client, raced, list.slice(raced_hdr, 0, 1), false)
     settle(mut client, mut server, 1000000)
+    if let Some(conn) = server.h {
+        assert(result.unwrap(bound bytes 0 {
+            h3.has_exchange(conn, raced)
+        }))
+        assert(h3.has_exchange(conn, below))
+    } else {
+        fail("missing server")
+    }
+    for ev in server.events {
+        if let Requested(id, _) = ev {
+            assert(id == below)
+        }
+    }
     shutdown_two_phase(mut server)
     settle(mut client, mut server, 2000000)
     // Finish HEADERS on `raced` (ID 4 == cutoff) and open a fresh stream (ID 8 > cutoff).
@@ -731,6 +744,27 @@ fn goaway_cutoff_admits_below_and_refuses_at_or_above() -> Result[(), ()] {
     settle(mut client, mut server, 3000000)
     assert(received_reset(client, raced, 0x10b))
     assert(received_reset(client, after, 0x10b))
+    let mut opened_after = false
+    for ev in server.raw {
+        if let Opened(s: id, ..) = ev {
+            if id == after {
+                opened_after = true
+            }
+        }
+    }
+    assert(opened_after)
+    let mut cancelled_race = false
+    for ev in server.events {
+        if let Cancelled(id, code) = ev {
+            assert(id == raced && code == 0x10b)
+            cancelled_race = true
+        }
+    }
+    assert(cancelled_race)
+    if let Some(conn) = server.h {
+        assert(!h3.has_exchange(conn, raced) && !h3.has_exchange(conn, after))
+        assert(h3.has_exchange(conn, below))
+    }
     // `below` (ID 0) still completes cleanly.
     answer(mut server, below, 200, list.new(), true)
     release_slot(mut server, below)
@@ -738,6 +772,10 @@ fn goaway_cutoff_admits_below_and_refuses_at_or_above() -> Result[(), ()] {
     let mut response_bytes: Bytes = list.with_capacity(64)
     assert(result.unwrap(quic.read(mut client.q, c, below, mut response_bytes)))
     assert(list.len(response_bytes) > 0)
+    settle(mut client, mut server, 50000000)
+    if let Some(conn) = server.h {
+        assert(!h3.has_exchange(conn, below) && h3.quiescent(conn))
+    }
     Ok(())
 }
 
@@ -901,8 +939,10 @@ fn reset_exchange_frees_prefix_capacity_and_allows_drain() -> Result[(), ()] {
     answer(mut server, id, 200, fields, false)
     if let Some(mut conn) = server.h {
         assert(h3.active_exchanges(conn) == 1 && !h3.quiescent(conn))
+        assert(h3.has_exchange(conn, id))
         result.unwrap(h3.reset_stream(mut conn, mut server.q, id, 0x102))
         assert(h3.active_exchanges(conn) == 0 && h3.quiescent(conn))
+        assert(!h3.has_exchange(conn, id))
         assert(h3.stream_priority(conn, id) == None)
     } else {
         fail("missing server")
