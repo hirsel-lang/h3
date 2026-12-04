@@ -1,27 +1,32 @@
-# hirsel.lock: written by hirsel; do not edit.
-version = 2
-
-[[package]]
-id = "hirsel.ai/bitpack@1"
-version = "1.0.0"
-root = "sha256:fd8965f3285d418d92a77a72f13fec1166fd287a48ddbdaaf9a6a02c5b851416"
-source = "git:https://github.com/hirsel-lang/bitpack#0d14540a5197a5ca7c7786be5d10043b02a8585d"
-edges = ["std@1"]
-
-[[package]]
-id = "hirsel.ai/h3@1"
-version = "1.0.0"
-source = "member:."
-edges = ["hirsel.ai/bitpack@1", "hirsel.ai/quic@1", "std@1"]
-
-[[package]]
-id = "hirsel.ai/quic@1"
-version = "1.0.0"
-root = "sha256:867cecb88a269fa23518eccd210e664dd8b4a27ac8ec6731a55644300b85d0b4"
-source = "git:https://github.com/hirsel-lang/quic#aa80186af7819452587de4dad439f247be3e1602"
-edges = ["hirsel.ai/bitpack@1", "std@1"]
-
-[[package]]
-id = "std@1"
-source = "toolchain"
-edges = []
+// hirsel.lock: written by hirsel; do not edit.
+pkg_v1.Lock(
+    packages: [
+        ("hirsel.ai/bitpack@1", LockRow(
+            kind: Published(
+                version: "1.0.0",
+                root: "sha256:fd8965f3285d418d92a77a72f13fec1166fd287a48ddbdaaf9a6a02c5b851416",
+                source: Git(url: "https://github.com/hirsel-lang/bitpack", rev: "0d14540a5197a5ca7c7786be5d10043b02a8585d"),
+            ),
+            edges: ["std@1"],
+        )),
+        ("hirsel.ai/h3@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: ".",
+            ),
+            edges: ["hirsel.ai/bitpack@1", "hirsel.ai/quic@1", "std@1"],
+        )),
+        ("hirsel.ai/quic@1", LockRow(
+            kind: Published(
+                version: "1.0.0",
+                root: "sha256:867cecb88a269fa23518eccd210e664dd8b4a27ac8ec6731a55644300b85d0b4",
+                source: Git(url: "https://github.com/hirsel-lang/quic", rev: "aa80186af7819452587de4dad439f247be3e1602"),
+            ),
+            edges: ["hirsel.ai/bitpack@1", "std@1"],
+        )),
+        ("std@1", LockRow(
+            kind: Toolchain,
+            edges: [],
+        )),
+    ],
+)
