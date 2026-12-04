@@ -115,6 +115,18 @@ fn open_raw(mut c: Side, bidi: bool) -> quic.StreamId {
     result.unwrap(quic.open(mut c.q, option.unwrap(c.handle), bidi))
 }
 
+fn check_blocked(side: Side, expected: Option[(quic.StreamId, u64)]) {
+    if let Some(c) = side.h {
+        let actual = result.unwrap(bound bytes 0 {
+            h3.blocked_stream(c, 0)
+        })
+        assert(actual == expected)
+        assert(h3.blocked_stream(c, 1) == None)
+    } else {
+        fail("missing server")
+    }
+}
+
 /// A partially received Insert With Literal Name can unblock only once its final byte arrives.
 @test
 fn qpack_request_waits_for_the_complete_encoder_instruction() -> Result[(), ()] {
@@ -128,13 +140,16 @@ fn qpack_request_waits_for_the_complete_encoder_instruction() -> Result[(), ()] 
     raw_send(mut client, request, blocked_headers(), true)
     settle(mut client, mut server, 1000000)
     assert(list.len(server.events) == 0)
+    check_blocked(server, Some((request, 1)))
     let encoder = open_raw(mut client, false)
     // Encoder stream type, capacity 64, one-byte literal name and the value length.
     raw_send(mut client, encoder, b"\x02\x3f\x21\x41x\x01", false)
     settle(mut client, mut server, 2000000)
     assert(list.len(server.events) == 0)
+    check_blocked(server, Some((request, 1)))
     raw_send(mut client, encoder, b"y", false)
     settle(mut client, mut server, 3000000)
+    check_blocked(server, None)
     if let Requested(id, req) = server.events[0] {
         assert(id == request && req.fields == list_f1(f(b"x", b"y")))
     } else {
@@ -145,6 +160,67 @@ fn qpack_request_waits_for_the_complete_encoder_instruction() -> Result[(), ()] 
     } else {
         fail("expected the blocked request to finish")
     }
+    Ok(())
+}
+
+/// A stream can unblock its initial section and block on trailers in one receive.
+/// Resets free the decoder's one blocked slot both before and after dispatch.
+@test
+fn blocked_sections_remain_observable_and_can_be_reset() -> Result[(), ()] {
+    let (c0, s0) = peers()
+    let mut client = take c0
+    let mut server = take s0
+    settle(mut client, mut server, 1)
+    let mut limits = h3.defaults()
+    limits.qpack_blocked_streams = 1
+    connected_with_limits(mut server, false, limits)
+    let _ = raw_control(mut client)
+    let cancelled_head = open_raw(mut client, true)
+    raw_send(mut client, cancelled_head, blocked_headers(), false)
+    settle(mut client, mut server, 1000000)
+    check_blocked(server, Some((cancelled_head, 1)))
+    assert(list.len(server.events) == 0)
+    if let Some(mut conn) = server.h {
+        result.unwrap(h3.reset_stream(mut conn, mut server.q, cancelled_head, 0x10c))
+        if let Error(State) = h3.reset_stream(mut conn, mut server.q, cancelled_head,
+            0x10c) {} else {
+            fail("an untracked stream must return State")
+        }
+    }
+    check_blocked(server, None)
+    settle(mut client, mut server, 2000000)
+    assert(received_reset(client, cancelled_head, 0x10c))
+    let request = open_raw(mut client, true)
+    let mut frames = blocked_headers()
+    // Required insert count two, base one, and post-base index zero.
+    list.append(mut frames, wire.frame(wire.FRAME_HEADERS, b"\x03\x80\x10"))
+    raw_send(mut client, request, frames, false)
+    settle(mut client, mut server, 3000000)
+    check_blocked(server, Some((request, 1)))
+    assert(list.len(server.events) == 0)
+    let encoder = open_raw(mut client, false)
+    raw_send(mut client, encoder, b"\x02\x3f\x21\x41x\x01y", false)
+    settle(mut client, mut server, 4000000)
+    check_blocked(server, Some((request, 2)))
+    assert(list.len(server.events) == 1)
+    if let Requested(id, req) = server.events[0] {
+        assert(id == request && req.fields == list_f1(f(b"x", b"y")))
+    } else {
+        fail("expected the request before the blocked trailers")
+    }
+    if let Some(mut conn) = server.h {
+        result.unwrap(h3.reset_stream(mut conn, mut server.q, request, 0x10c))
+        assert(h3.quiescent(conn))
+    }
+    check_blocked(server, None)
+    release_slot(mut server, request)
+    settle(mut client, mut server, 5000000)
+    assert(received_reset(client, request, 0x10c))
+    let mut feedback: Bytes = list.with_capacity(32)
+    let handle = option.unwrap(client.handle)
+    assert(!result.unwrap(quic.read(mut client.q, handle, StreamId(11), mut feedback)))
+    // Decoder preface, cancel stream 0, insert count increment, ack and cancel stream 4.
+    assert(feedback == b"\x03\x40\x01\x84\x44")
     Ok(())
 }
 

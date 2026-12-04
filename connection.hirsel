@@ -658,8 +658,10 @@ fn cancel_qpack(mut h: Connection, mut e: quic.Endpoint, id: quic.StreamId) -> R
     Ok(())
 }
 
-/// Abort a server exchange and discard its queued response bytes. The handler
-/// still releases its work slot with release after its work ends.
+/// Abort a tracked server exchange, including one blocked before Requested.
+/// Discard queued response bytes and cancel any blocked QPACK section.
+/// An unknown exchange returns State. A dispatched handler still releases
+/// its work slot with release after its work ends.
 pub fn reset_stream(mut h: Connection, mut e: quic.Endpoint, id: quic.StreamId, code: u64) ->
     Result[(), Error] {
     if h.client || code > wire.MAX_VARINT {
@@ -671,6 +673,20 @@ pub fn reset_stream(mut h: Connection, mut e: quic.Endpoint, id: quic.StreamId, 
     let reset = reset_exchange(mut h, mut e, k, code)
     close_on_error(h.handle, mut e, reset) ?=> |_| Capacity
     Ok(())
+}
+
+/// Read a blocked field section's stream ID and required QPACK insert count.
+/// Enumerate from index zero to None after receive or read_data. Indices can
+/// change as sections unblock or streams reset. The required insert count
+/// distinguishes successive waits on the same stream.
+pub fn blocked_stream(h: Connection, index: u64) -> Option[(quic.StreamId, u64)] noalloc {
+    match qpack.blocked_stream(h.decode, index) {
+        Some((raw, required)) => {
+            let id: quic.StreamId = StreamId(raw)
+            Some((id, required))
+        },
+        None => None,
+    }
 }
 
 /// Count the request exchanges still tracked in either direction.
