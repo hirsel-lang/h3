@@ -315,6 +315,64 @@ fn request_authority_is_validated_before_dispatch() -> Result[(), ()] {
     Ok(())
 }
 
+/// RFC 9114 §7.2.7 and the pinned h3spec MAX_PUSH_ID cases.
+@test
+fn max_push_id_persists_across_control_frames_and_reads() -> Result[(), ()] {
+    for (input, code) in [
+        // h3spec v0.1.15 case 24: 5 followed by 3 in one control write.
+        (b"\x0d\x01\x05\x0d\x01\x03", 0x108u64),
+        // The pinned trailing-octet fixture must still fail with H3_FRAME_ERROR.
+        (b"\x0d\x02\x05\x00", 0x106u64),
+        // Decrease from 65 to 64 after several successful reads.
+        (b"\x0d\x02\x40\x40", 0x108u64),
+    ] {
+        let (c0, s0) = peers()
+        let mut client = take c0
+        let mut server = take s0
+        settle(mut client, mut server, 1)
+        connected(mut server, false)
+        let control = raw_control(mut client)
+        if input == b"\x0d\x02\x40\x40" {
+            // Zero, an increase, an equal repeat, then half of the two-byte encoding of 65.
+            raw_send(mut client, control, b"\x0d\x01\x00\x0d\x01\x05\x0d\x01\x05\x0d\x02\x40",
+                false)
+            settle(mut client, mut server, 1000000)
+            raw_send(mut client, control, b"\x41", false)
+            settle(mut client, mut server, 2000000)
+            assert(list.len(server.events) == 0)
+        }
+        raw_send(mut client, control, input, false)
+        let (_, parsed) = pump_h3(mut client, mut server, CLIENT, 3000000)
+        assert(parsed == Error(code))
+        let _ = pump(mut server, mut client, SERVER, 3000000)
+        let mut closed = false
+        for ev in client.raw {
+            if let Closed(_, Application(code: actual)) = ev {
+                assert(actual == code)
+                closed = true
+            }
+        }
+        assert(closed)
+    }
+    let (c0, s0) = peers()
+    let mut client = take c0
+    let mut server = take s0
+    settle(mut client, mut server, 1)
+    connected(mut client, true)
+    let control = raw_control(mut server)
+    raw_send(mut server, control, b"\x0d\x01\x00", false)
+    let (_, parsed) = pump_h3(mut server, mut client, SERVER, 1000000)
+    assert(parsed == Error(0x105))
+    let _ = pump(mut client, mut server, CLIENT, 1000000)
+    for ev in server.raw {
+        if let Closed(_, Application(code: code)) = ev {
+            assert(code == 0x105)
+            return Ok(())
+        }
+    }
+    fail("a server's MAX_PUSH_ID must close the client connection")
+}
+
 /// RFC 9114 §§4.2 and 4.3.2: a second :status, uppercase field name, connection field,
 /// or pseudo-header after a normal field must reset the request stream.
 @test

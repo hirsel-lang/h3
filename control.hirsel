@@ -7,6 +7,7 @@ pub opaque type Reader {
     client: bool,
     seen: bool,
     goaway: Option[u64],
+    max_push_id: u64,
     max_settings: u64,
     max_priority: u64
 }
@@ -15,11 +16,11 @@ pub fn reader(client: bool, max_settings: u32, max_priority: u32) -> Reader {
     let settings: u64 = int.widen(max_settings)
     let priority: u64 = int.widen(max_priority)
     Reader(buf: list.with_capacity(order.max(settings, priority) + 16), skip: 0, client: client,
-        seen: false, goaway: None, max_settings: settings, max_priority: priority)
+        seen: false, goaway: None, max_push_id: 0, max_settings: settings, max_priority: priority)
 }
 
-fn read_event(client: bool, goaway: Option[u64], kind: u64, input: Bytes, at: u64, end: u64) ->
-    Result[Option[Event], u64] {
+fn read_event(client: bool, goaway: Option[u64], mut max_push_id: u64, kind: u64, input: Bytes,
+    at: u64, end: u64) -> Result[Option[Event], u64] {
     if kind == wire.FRAME_SETTINGS {
         let s = wire.read_settings(input, at, end)?
         if let Some(v) = wire.setting(s, wire.SETTINGS_ENABLE_CONNECT_PROTOCOL) {
@@ -52,6 +53,10 @@ fn read_event(client: bool, goaway: Option[u64], kind: u64, input: Bytes, at: u6
         if client {
             return Error(wire.H3_FRAME_UNEXPECTED)
         }
+        if id < max_push_id {
+            return Error(wire.H3_ID_ERROR)
+        }
+        max_push_id = id
         return Ok(None)
     }
     if client && id % 4 != 0 {
@@ -118,7 +123,7 @@ fn frames(mut r: Reader, extension_signal: Option[u64], mut out: List[Event]) ->
             return Ok(())
         }
         let end = h.head + h.len
-        let parsed = read_event(r.client, r.goaway, h.kind, r.buf, h.head, end)
+        let parsed = read_event(r.client, r.goaway, mut r.max_push_id, h.kind, r.buf, h.head, end)
         list.drop_prefix(mut r.buf, end)
         if let Some(take event) = (take parsed)? {
             if h.kind == wire.FRAME_SETTINGS {
