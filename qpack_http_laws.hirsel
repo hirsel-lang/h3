@@ -3,8 +3,13 @@ const MODULES: u64 = 168
 fn module_request(i: u64) -> List[qpack.Field] {
     let mut req = get()
     req[3] = f(b":path", string.as_bytes("/modules/module-\(i).js"))
-    list.push(mut req, f(b"user-agent",
-        b"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"))
+    list.push(
+        mut req,
+        f(
+            b"user-agent",
+            b"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+        ),
+    )
     list.push(mut req, f(b"accept-language", b"en-US,en;q=0.9,fr;q=0.7"))
     list.push(mut req, f(b"referer", b"https://example.test/modules/index.html"))
     list.push(mut req, f(b"sec-fetch-mode", b"cors"))
@@ -67,8 +72,12 @@ fn module_headers(dynamic: bool) -> (u64, u64) {
                 let quic.StreamId(raw) = id
                 let i = raw / 4
                 let expected = module_request(i)
-                assert(req.method == b"GET" && req.scheme == Some(b"https") && req.authority ==
-                    Some(b"example.test") && req.path == Some(clone(expected[3].value)))
+                assert(
+                    req.method == b"GET"
+                        && req.scheme == Some(b"https")
+                        && req.authority == Some(b"example.test")
+                        && req.path == Some(clone(expected[3].value)),
+                )
                 assert(req.fields == list.slice(expected, 4, list.len(expected)))
                 answer(mut server, id, 200, module_response(i), true)
                 release_slot(mut server, id)
@@ -101,7 +110,8 @@ fn dynamic_qpack_halves_168_module_header_bytes() -> Result[(), ()] {
     let (dynamic_req, dynamic_resp) = module_headers(true)
     if dynamic_req * 2 >= static_req || dynamic_resp * 2 >= static_resp {
         fail(
-            "request bytes \(static_req) vs \(dynamic_req), response bytes \(static_resp) vs \(dynamic_resp)")
+            "request bytes \(static_req) vs \(dynamic_req), response bytes \(static_resp) vs \(dynamic_resp)",
+        )
     }
     Ok(())
 }
@@ -117,9 +127,11 @@ fn open_raw(mut c: Side, bidi: bool) -> quic.StreamId {
 
 fn check_blocked(side: Side, expected: Option[(quic.StreamId, u64)]) {
     if let Some(c) = side.h {
-        let actual = result.unwrap(bound bytes 0 {
-            h3.blocked_stream(c, 0)
-        })
+        let actual = result.unwrap(
+            bound bytes 0 {
+                h3.blocked_stream(c, 0)
+            },
+        )
         assert(actual == expected)
         assert(h3.blocked_stream(c, 1) == None)
     } else {
@@ -182,8 +194,9 @@ fn blocked_sections_remain_observable_and_can_be_reset() -> Result[(), ()] {
     assert(list.len(server.events) == 0)
     if let Some(mut conn) = server.h {
         result.unwrap(h3.reset_stream(mut conn, mut server.q, cancelled_head, 0x10c))
-        if let Error(State) = h3.reset_stream(mut conn, mut server.q, cancelled_head,
-            0x10c) {} else {
+        if let Error(
+            State,
+        ) = h3.reset_stream(mut conn, mut server.q, cancelled_head, 0x10c) {} else {
             fail("an untracked stream must return State")
         }
     }

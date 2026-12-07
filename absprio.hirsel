@@ -40,11 +40,14 @@ pub fn format(p: Priority, mut out: Bytes) {
 pkg fn field_value(p: Priority) -> (Inline[u8, 6], u64) noalloc {
     let u = priority(p.urgency, p.incremental).urgency
     let value: Inline[u8, 6] = [b'u', b'=', b'0' + u, b',', b' ', b'i']
-    (value, if p.incremental {
-        6
-    } else {
-        3
-    })
+    (
+        value,
+        if p.incremental {
+            6
+        } else {
+            3
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------------------
@@ -547,8 +550,10 @@ pub fn activate(mut s: Scheduler, id: u64, prio: Priority) {
         return
     }
     let idx = list.len(s.nodes)
-    list.push(mut s.nodes,
-        Node(id, urgency: p.urgency, incremental: p.incremental, prev: NONE, next: NONE))
+    list.push(
+        mut s.nodes,
+        Node(id, urgency: p.urgency, incremental: p.incremental, prev: NONE, next: NONE),
+    )
     s.count += 1
     link_node(mut s, idx)
 }

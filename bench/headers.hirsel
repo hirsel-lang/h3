@@ -14,10 +14,20 @@ fn fields(n: u64) -> List[h3.qpack.Field] {
     list.push(mut out, field(b"accept", b"*/*"))
     list.push(mut out, field(b"accept-encoding", b"gzip, deflate, br"))
     list.push(mut out, field(b"accept-language", b"en-US,en;q=0.9"))
-    list.push(mut out, field(b"user-agent",
-        b"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"))
-    list.push(mut out, field(b"sec-ch-ua",
-        b"\"Browser\";v=\"141\", \"Chromium\";v=\"141\", \"Not.A/Brand\";v=\"24\""))
+    list.push(
+        mut out,
+        field(
+            b"user-agent",
+            b"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36",
+        ),
+    )
+    list.push(
+        mut out,
+        field(
+            b"sec-ch-ua",
+            b"\"Browser\";v=\"141\", \"Chromium\";v=\"141\", \"Not.A/Brand\";v=\"24\"",
+        ),
+    )
     list.push(mut out, field(b"sec-ch-ua-mobile", b"?0"))
     list.push(mut out, field(b"sec-ch-ua-platform", b"\"Linux\""))
     list.push(mut out, field(b"sec-fetch-dest", b"script"))
@@ -38,12 +48,15 @@ fn upstream_bytes(cap: u64) -> (u64, u64) {
         let mut instructions: Bytes = list.new()
         let mut section: Bytes = list.new()
         result.unwrap(h3.qpack.encode(mut enc, id, request, mut instructions, mut section))
-        assert(result.unwrap(h3.qpack.receive_encoder(mut dec, instructions)) == list.len(
-            instructions))
+        assert(
+            result.unwrap(h3.qpack.receive_encoder(mut dec, instructions))
+                == list.len(instructions),
+        )
         let mut decoded: List[h3.qpack.Field] = list.new()
         let mut feedback: Bytes = list.new()
-        if let Ok(Decoded) = h3.qpack.decode(mut dec, id, section, 32768, mut decoded,
-            mut feedback) {} else {
+        if let Ok(
+            Decoded,
+        ) = h3.qpack.decode(mut dec, id, section, 32768, mut decoded, mut feedback) {} else {
             fail("encoder instructions precede each field section")
         }
         assert(decoded == request)

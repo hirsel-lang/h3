@@ -51,8 +51,15 @@ fn need(r: Result[Option[u64], field_coding.CodingError]) -> Result[u64, QpackEr
 }
 
 /// A string literal (RFC 9204 §4.1.2) whose length prefix has bits bits and H flag h_bit.
-fn read_string(input: Bytes, mut at: u64, end: u64, bits: u64, h_bit: u8, limit: u64,
-    mut out: Bytes) -> Result[(), QpackError] {
+fn read_string(
+    input: Bytes,
+    mut at: u64,
+    end: u64,
+    bits: u64,
+    h_bit: u8,
+    limit: u64,
+    mut out: Bytes,
+) -> Result[(), QpackError] {
     if at >= end {
         return Error(Decompression)
     }
@@ -63,8 +70,10 @@ fn read_string(input: Bytes, mut at: u64, end: u64, bits: u64, h_bit: u8, limit:
         return Error(Decompression)
     }
     if huffman {
-        result.map_err(field_coding.huffman_decode(input, i, i + len, limit, mut out),
-            coding_error)?
+        result.map_err(
+            field_coding.huffman_decode(input, i, i + len, limit, mut out),
+            coding_error,
+        )?
     } else {
         if len > limit {
             return Error(TooLarge)
@@ -124,8 +133,10 @@ fn write_literal(s: Bytes, bits: u64, flags: u8, h_bit: u8, huffman: bool, mut o
 }
 
 fn sensitive(name: Bytes) -> bool noalloc {
-    name == string.as_bytes("authorization") || name == string.as_bytes("proxy-authorization") ||
-        name == string.as_bytes("cookie") || name == string.as_bytes("set-cookie")
+    name == string.as_bytes("authorization")
+        || name == string.as_bytes("proxy-authorization")
+        || name == string.as_bytes("cookie")
+        || name == string.as_bytes("set-cookie")
 }
 
 fn write_static_field(f: Field, huffman: bool, mut out: Bytes) {
@@ -204,8 +215,12 @@ fn copy_name(t: Table, is_static: bool, index: u64) -> Result[Bytes, QpackError]
     Ok(clone(entry.name))
 }
 
-fn dynamic_ref(base: u64, index: u64, required: u64, post: bool) -> Result[u64,
-    QpackError] noalloc {
+fn dynamic_ref(
+    base: u64,
+    index: u64,
+    required: u64,
+    post: bool,
+) -> Result[u64, QpackError] noalloc {
     let absolute = if post {
         if base >= required || index >= required - base {
             return Error(Decompression)
@@ -223,8 +238,16 @@ fn dynamic_ref(base: u64, index: u64, required: u64, post: bool) -> Result[u64,
     Ok(absolute)
 }
 
-fn decode_fields(t: Table, input: Bytes, at: u64, end: u64, max_size: u64, required: u64, base: u64,
-    mut fields: List[Field]) -> Result[(), QpackError] {
+fn decode_fields(
+    t: Table,
+    input: Bytes,
+    at: u64,
+    end: u64,
+    max_size: u64,
+    required: u64,
+    base: u64,
+    mut fields: List[Field],
+) -> Result[(), QpackError] {
     let mut i = at
     let mut used = 0u64
     while i < end {
@@ -273,8 +296,13 @@ fn decode_fields(t: Table, input: Bytes, at: u64, end: u64, max_size: u64, requi
 }
 
 /// Decode a field section on a connection that advertised the RFC 9204 defaults.
-pub fn decode_section(input: Bytes, at: u64, end: u64, max_size: u64, mut fields: List[Field]) ->
-    Result[(), QpackError] {
+pub fn decode_section(
+    input: Bytes,
+    at: u64,
+    end: u64,
+    max_size: u64,
+    mut fields: List[Field],
+) -> Result[(), QpackError] {
     let t = table(0)
     let (required, base, start) = field_prefix(t, input, at, end, None)?
     decode_fields(t, input, start, end, max_size, required, base, mut fields)

@@ -3,19 +3,35 @@ const CLIENT: Addr = std.net.localhost(24201)
 const SERVER: Addr = std.net.localhost(24202)
 
 fn config() -> quic.EndpointConfig {
-    quic.EndpointConfig(member: 0, members: 1, cid: quic.cid_defaults(), max_mtu: 1200,
-        retry: quic.retry_defaults(Never), ack: quic.ack_defaults(), path: quic.path_defaults(),
+    quic.EndpointConfig(
+        member: 0,
+        members: 1,
+        cid: quic.cid_defaults(),
+        max_mtu: 1200,
+        retry: quic.retry_defaults(Never),
+        ack: quic.ack_defaults(),
+        path: quic.path_defaults(),
         reset_key: result.unwrap(secret.seal(b"h3 law reset", "mac")),
         token_key: result.unwrap(secret.seal(b"h3 law token", "kdf")),
-        limits: quic.EndpointLimits(connections: 1, unvalidated: 1, datagram_bytes: 0))
+        limits: quic.EndpointLimits(connections: 1, unvalidated: 1, datagram_bytes: 0),
+    )
 }
 
 fn transport() -> quic.TransportConfig {
     let mut alpn: List[String] = list.with_capacity(1)
     list.push(mut alpn, "h3")
-    quic.TransportConfig(max_idle_ms: 5000, initial_max_data: 65536, initial_max_stream_data: 8192,
-        max_streams_bidi: 4, max_streams_uni: 4, max_datagram_frame: 0, send_bytes: 65536,
-        flow: quic.flow_defaults(), alpn: take alpn, client_pins: None)
+    quic.TransportConfig(
+        max_idle_ms: 5000,
+        initial_max_data: 65536,
+        initial_max_stream_data: 8192,
+        max_streams_bidi: 4,
+        max_streams_uni: 4,
+        max_datagram_frame: 0,
+        send_bytes: 65536,
+        flow: quic.flow_defaults(),
+        alpn: take alpn,
+        client_pins: None,
+    )
 }
 
 fn identity() -> quic.handshake.Identity {
@@ -25,8 +41,13 @@ fn identity() -> quic.handshake.Identity {
     }
     list.push(mut scalar, 3)
     let mut point: Bytes = list.with_capacity(65)
-    let signing = result.unwrap(
-        secret.sign_key(P256, provide.random_tape(take scalar), "tls_serve sign(p256)", mut point))
+    let signing = result
+        .unwrap(secret.sign_key(
+        P256,
+        provide.random_tape(take scalar),
+        "tls_serve sign(p256)",
+        mut point,
+    ))
     let key = result.unwrap(secret.narrow(signing, "tls_serve"))
     let mut chain: List[Bytes] = list.with_capacity(1)
     list.push(mut chain, cert_old())
@@ -45,8 +66,15 @@ type Side {
 }
 
 fn init_side(take q: quic.Endpoint) -> Side {
-    Side(q: take q, h: None, handle: None, raw: list.new(), events: list.new(), measure: false,
-        stream_bytes: map.new())
+    Side(
+        q: take q,
+        h: None,
+        handle: None,
+        raw: list.new(),
+        events: list.new(),
+        measure: false,
+        stream_bytes: map.new(),
+    )
 }
 
 fn peers() -> (Side, Side) {
@@ -64,8 +92,8 @@ fn peers_with_streams(streams: u64) -> (Side, Side) {
     let mut client = result.unwrap(quic.endpoint(provide.random(39), config(), list.new()))
     let mut pins: List[quic.handshake.Pin] = list.with_capacity(1)
     list.push(mut pins, Cert(old_digest()))
-    let _ = result.unwrap(
-        quic.connect(mut client, 0, SERVER, "server", take pins, None, take tuning))
+    let _ = result
+        .unwrap(quic.connect(mut client, 0, SERVER, "server", take pins, None, take tuning))
     (init_side(take client), init_side(take server))
 }
 
@@ -173,8 +201,10 @@ fn client_get(mut side: Side) -> quic.StreamId {
 }
 
 fn raw_send(mut side: Side, id: quic.StreamId, data: Bytes, fin: bool) {
-    assert(result.unwrap(quic.write(mut side.q, option.unwrap(side.handle), id, data, fin)) ==
-        list.len(data))
+    assert(
+        result.unwrap(quic.write(mut side.q, option.unwrap(side.handle), id, data, fin))
+            == list.len(data),
+    )
 }
 
 fn received_reset(p: Side, id: quic.StreamId, expected: u64) -> bool {
@@ -239,7 +269,9 @@ fn request_authority_is_validated_before_dispatch() -> Result[(), ()] {
     connected(mut server, false)
     let _ = raw_control(mut client)
     let mut now = 1000000u64
-    let cases: List[(Bytes, Option[Bytes], Option[Bytes], bool, bool)] = [
+    let cases: List[
+        (Bytes, Option[Bytes], Option[Bytes], bool, bool),
+    ] = [
         (b"https", None, None, false, false),
         (b"HTTP", None, None, false, false),
         (b"https", Some(b""), Some(b"example.test"), false, false),
@@ -334,8 +366,12 @@ fn max_push_id_persists_across_control_frames_and_reads() -> Result[(), ()] {
         let control = raw_control(mut client)
         if input == b"\x0d\x02\x40\x40" {
             // Zero, an increase, an equal repeat, then half of the two-byte encoding of 65.
-            raw_send(mut client, control, b"\x0d\x01\x00\x0d\x01\x05\x0d\x01\x05\x0d\x02\x40",
-                false)
+            raw_send(
+                mut client,
+                control,
+                b"\x0d\x01\x00\x0d\x01\x05\x0d\x01\x05\x0d\x02\x40",
+                false,
+            )
             settle(mut client, mut server, 1000000)
             raw_send(mut client, control, b"\x41", false)
             settle(mut client, mut server, 2000000)
@@ -435,7 +471,8 @@ fn early_hints_shared_body_and_goaway() -> Result[(), ()] {
     assert(list.len(client.events) == 2)
     if let (Informational(_, hint), Responded(_, final)) = (client.events[0], client.events[1]) {
         assert(
-            hint.status == 103 && hint.fields == list_f1(f(b"link", b"</style.css>; rel=preload")))
+            hint.status == 103 && hint.fields == list_f1(f(b"link", b"</style.css>; rel=preload")),
+        )
         assert(final.status == 200)
     } else {
         fail("103 must precede the final response")
@@ -477,9 +514,11 @@ fn priority_order(early: bool) -> List[quic.StreamId] {
     let b = result.unwrap(quic.open(mut client.q, c, true))
     // RFC 9218 §7.2: type (QUIC varint 0xF0700), length 4, stream ID 4, and "u=0".
     let update = b"\x80\x0f\x07\x00\x04\x04u=0"
-    let head = option.unwrap(result.unwrap(bound bytes 0 {
-        wire.read_head(update, 0, list.len(update))
-    }))
+    let head = option.unwrap(result.unwrap(
+        bound bytes 0 {
+            wire.read_head(update, 0, list.len(update))
+        },
+    ))
     assert(head == wire.Head(kind: 0xf0700, len: 4, head: 5))
     if early {
         raw_send(mut client, control, update, false)
@@ -549,18 +588,27 @@ fn priority_update_overrides_header_in_both_arrival_orders() -> Result[(), ()] {
 @test
 fn absprio_scheduler_and_parser_match_rfc_9218() -> Result[(), ()] {
     let priorities = [b"", b"u=0, i", b"u=6, i=?0, unknown=1", b"u=99, i", b"u=1, bad syntax!"]
-    let expected = [absprio.default(), absprio.priority(0, true), absprio.priority(6, false),
-        absprio.priority(3, true), absprio.default()]
+    let expected = [
+        absprio.default(),
+        absprio.priority(0, true),
+        absprio.priority(6, false),
+        absprio.priority(3, true),
+        absprio.default(),
+    ]
     for i in 0u64 .. 5 {
-        let parsed = result.unwrap(bound bytes 0 {
-            absprio.parse(priorities[i])
-        })
+        let parsed = result.unwrap(
+            bound bytes 0 {
+                absprio.parse(priorities[i])
+            },
+        )
         assert(parsed == expected[i])
     }
     let mut field: Bytes = list.with_capacity(6)
-    result.unwrap(bound bytes 0 {
-        absprio.format(absprio.priority(0, true), mut field)
-    })
+    result.unwrap(
+        bound bytes 0 {
+            absprio.format(absprio.priority(0, true), mut field)
+        },
+    )
     assert(field == b"u=0, i")
     let mut s = absprio.scheduler()
     absprio.activate(mut s, 8, absprio.priority(2, false))
@@ -569,45 +617,91 @@ fn absprio_scheduler_and_parser_match_rfc_9218() -> Result[(), ()] {
     absprio.activate(mut s, 16, absprio.priority(2, true))
     absprio.activate(mut s, 20, absprio.priority(5, false))
     // Non-incremental ascending stream ID first, staying on 4 until deactivated.
-    assert(result.unwrap(bound bytes 0 {
-        absprio.next(mut s)
-    }) == Some(4u64))
-    assert(result.unwrap(bound bytes 0 {
-        absprio.next(mut s)
-    }) == Some(4u64))
-    result.unwrap(bound bytes 0 {
-        absprio.deactivate(mut s, 4)
-    })
-    assert(result.unwrap(bound bytes 0 {
-        absprio.next(mut s)
-    }) == Some(8u64))
-    result.unwrap(bound bytes 0 {
-        absprio.deactivate(mut s, 8)
-    })
+    assert(
+        result.unwrap(
+            bound bytes 0 {
+                absprio.next(mut s)
+            },
+        )
+            == Some(4u64),
+    )
+    assert(
+        result.unwrap(
+            bound bytes 0 {
+                absprio.next(mut s)
+            },
+        )
+            == Some(4u64),
+    )
+    result.unwrap(
+        bound bytes 0 {
+            absprio.deactivate(mut s, 4)
+        },
+    )
+    assert(
+        result.unwrap(
+            bound bytes 0 {
+                absprio.next(mut s)
+            },
+        )
+            == Some(8u64),
+    )
+    result.unwrap(
+        bound bytes 0 {
+            absprio.deactivate(mut s, 8)
+        },
+    )
     // Incremental streams at urgency 2 interleave round-robin ahead of urgency 5.
-    assert(result.unwrap(bound bytes 0 {
-        absprio.next(mut s)
-    }) == Some(12u64))
-    assert(result.unwrap(bound bytes 0 {
-        absprio.next(mut s)
-    }) == Some(16u64))
-    assert(result.unwrap(bound bytes 0 {
-        absprio.next(mut s)
-    }) == Some(12u64))
+    assert(
+        result.unwrap(
+            bound bytes 0 {
+                absprio.next(mut s)
+            },
+        )
+            == Some(12u64),
+    )
+    assert(
+        result.unwrap(
+            bound bytes 0 {
+                absprio.next(mut s)
+            },
+        )
+            == Some(16u64),
+    )
+    assert(
+        result.unwrap(
+            bound bytes 0 {
+                absprio.next(mut s)
+            },
+        )
+            == Some(12u64),
+    )
     // Reprioritizing 20 to urgency 0 preempts urgency 2.
-    result.unwrap(bound bytes 0 {
-        absprio.set_priority(mut s, 20, absprio.priority(0, false))
-    })
-    assert(result.unwrap(bound bytes 0 {
-        absprio.next(mut s)
-    }) == Some(20u64))
+    result.unwrap(
+        bound bytes 0 {
+            absprio.set_priority(mut s, 20, absprio.priority(0, false))
+        },
+    )
+    assert(
+        result.unwrap(
+            bound bytes 0 {
+                absprio.next(mut s)
+            },
+        )
+            == Some(20u64),
+    )
     absprio.deactivate(mut s, 20)
     absprio.deactivate(mut s, 12)
     absprio.deactivate(mut s, 16)
     assert(absprio.is_empty(s))
-    assert(result.unwrap(bound bytes 0 {
-        absprio.next(mut s)
-    }) == None)
+    assert(
+        result.unwrap(
+            bound bytes 0 {
+                absprio.next(mut s)
+            },
+        )
+            == None,
+    )
     Ok(())
 }
 
@@ -723,9 +817,11 @@ fn goaway_cutoff_admits_below_and_refuses_at_or_above() -> Result[(), ()] {
     raw_send(mut client, raced, list.slice(raced_hdr, 0, 1), false)
     settle(mut client, mut server, 1000000)
     if let Some(conn) = server.h {
-        assert(result.unwrap(bound bytes 0 {
-            h3.has_exchange(conn, raced)
-        }))
+        assert(result.unwrap(
+            bound bytes 0 {
+                h3.has_exchange(conn, raced)
+            },
+        ))
         assert(h3.has_exchange(conn, below))
     } else {
         fail("missing server")
@@ -820,15 +916,25 @@ fn h3_handler_work_stays_bounded_under_reset_floods() -> Result[(), ()] {
                     let _ = quic.stop(mut client.q, c, id, 0x10c)
                 } else if mode == 1 {
                     // MadeYouReset: send DATA larger than declared Content-Length: 2.
-                    let _ = quic.write(mut client.q, c, id, wire.frame(wire.FRAME_DATA, b"12345"),
-                        true)
+                    let _ = quic.write(
+                        mut client.q,
+                        c,
+                        id,
+                        wire.frame(wire.FRAME_DATA, b"12345"),
+                        true,
+                    )
                 } else if mode == 2 {
                     // STOP_SENDING only.
                     let _ = quic.stop(mut client.q, c, id, 0x10c)
                 } else {
                     // Clean completion of request body.
-                    let _ = quic.write(mut client.q, c, id, wire.frame(wire.FRAME_DATA, b"ok"),
-                        true)
+                    let _ = quic.write(
+                        mut client.q,
+                        c,
+                        id,
+                        wire.frame(wire.FRAME_DATA, b"ok"),
+                        true,
+                    )
                 }
             } else if list.len(live) > 0 {
                 // Release one handler slot (even if its stream was already reset/stopped).

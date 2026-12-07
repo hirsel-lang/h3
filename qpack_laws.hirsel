@@ -13,8 +13,9 @@ fn f(name: Bytes, value: Bytes) -> qpack.Field {
 fn zero_insert_count_cannot_have_negative_base() -> Result[(), ()] {
     for section in [b"\x00\x80", b"\x00\x81\xd9", b"\x00\xff\x00\xd9"] {
         let mut fields: List[qpack.Field] = list.new()
-        if let Error(Decompression) = qpack.decode_section(section, 0, list.len(section), 1024,
-            mut fields) {} else {
+        if let Error(
+            Decompression,
+        ) = qpack.decode_section(section, 0, list.len(section), 1024, mut fields) {} else {
             fail("a negative Delta Base decoded with zero Required Insert Count")
         }
     }
@@ -78,16 +79,23 @@ fn rfc_9204_appendix_b() -> Result[(), ()] {
     let mut static_encoder = result.unwrap(qpack.encoder(0, 0, 0, 0))
     let mut static_section: Bytes = list.with_capacity(17)
     let mut instructions: Bytes = list.new()
-    result.unwrap(result.unwrap(bound bytes 0 {
-        qpack.encode(mut static_encoder, 0, static_fields, mut instructions, mut static_section)
-    }))
+    result.unwrap(result.unwrap(
+        bound bytes 0 {
+            qpack.encode(mut static_encoder, 0, static_fields, mut instructions, mut static_section)
+        },
+    ))
     // RFC 9204 static indices 17 and 0, with the RFC 7541 Appendix C.4.1 Huffman string.
     assert(static_section == hex(b"0000d1508cf1e3c2e5f23a6ba0ab90f4ff"))
     assert(list.len(instructions) == 0)
     let cancellations = b"\x40\x7f\x01\x7f"
-    assert(result.unwrap(result.unwrap(bound bytes 0 {
-        qpack.receive_decoder(mut static_encoder, cancellations)
-    })) == 3)
+    assert(
+        result.unwrap(result.unwrap(
+            bound bytes 0 {
+                qpack.receive_decoder(mut static_encoder, cancellations)
+            },
+        ))
+            == 3,
+    )
     let sample = f(b":path", b"/sample/path")
     let custom = f(b"custom-key", b"custom-value")
     let b2_encoder = hex(b"3fbd01c00f7777772e6578616d706c652e636f6dc10c2f73616d706c652f70617468")
@@ -100,13 +108,20 @@ fn rfc_9204_appendix_b() -> Result[(), ()] {
     list.clear(mut section)
     result.unwrap(qpack.encode(mut encoder, 8, dynamic_fields, mut encoder_stream, mut section))
     let peer_feedback = b"\x84\x48"
-    assert(result.unwrap(result.unwrap(bound bytes 0 {
-        qpack.receive_decoder(mut encoder, peer_feedback)
-    })) == 2)
+    assert(
+        result.unwrap(result.unwrap(
+            bound bytes 0 {
+                qpack.receive_decoder(mut encoder, peer_feedback)
+            },
+        ))
+            == 2,
+    )
     let cancelled_ack = b"\x88"
-    if let Error(DecoderStream) = result.unwrap(bound bytes 0 {
-        qpack.receive_decoder(mut encoder, cancelled_ack)
-    }) {} else {
+    if let Error(DecoderStream) = result.unwrap(
+        bound bytes 0 {
+            qpack.receive_decoder(mut encoder, cancelled_ack)
+        },
+    ) {} else {
         fail("a cancelled section still accepts an acknowledgment")
     }
     assert(qpack.example_inserts(220, list_f2(clone(authority), clone(sample))) == b2_encoder)
@@ -161,8 +176,9 @@ fn decoder_stays_within_advertised_bounds() -> Result[(), ()] {
                 fail("an unfinished reference within the limit must wait")
             }
         }
-        if let Error(Decompression) = qpack.decode(mut d, 8, pending, 80, mut out,
-            mut ack) {} else {
+        if let Error(
+            Decompression,
+        ) = qpack.decode(mut d, 8, pending, 80, mut out, mut ack) {} else {
             fail("a third blocked stream exceeded the advertised limit")
         }
         assert(qpack.decoder_usage(d) == ((cap / 34) * 34, 64, 2))
@@ -173,9 +189,14 @@ fn decoder_stays_within_advertised_bounds() -> Result[(), ()] {
         }
         assert(qpack.decoder_usage(d) == ((cap / 34) * 34, 64, 2))
         let clear_capacity = b"\x20"
-        assert(result.unwrap(result.unwrap(bound bytes 0 {
-            qpack.receive_encoder(mut d, clear_capacity)
-        })) == 1)
+        assert(
+            result.unwrap(result.unwrap(
+                bound bytes 0 {
+                    qpack.receive_encoder(mut d, clear_capacity)
+                },
+            ))
+                == 1,
+        )
         assert(qpack.decoder_usage(d) == (0, 64, 2))
     }
     Ok(())
@@ -276,11 +297,15 @@ fn seeded_peer_never_exceeds_qpack_bounds() -> Result[(), ()] {
                     if choice == 0 {
                         list.append(mut section, b"\x00\x80")
                     } else if choice == 1 {
-                        list.append(mut section,
-                            b"\x00\x7f\xff\xff\xff\xff\xff\xff\xff\xff\x01\x10")
+                        list.append(
+                            mut section,
+                            b"\x00\x7f\xff\xff\xff\xff\xff\xff\xff\xff\x01\x10",
+                        )
                     } else if choice == 2 {
-                        list.append(mut section,
-                            b"\x00\x00\x1f\xff\xff\xff\xff\xff\xff\xff\xff\x01")
+                        list.append(
+                            mut section,
+                            b"\x00\x00\x1f\xff\xff\xff\xff\xff\xff\xff\xff\x01",
+                        )
                     } else {
                         let n = next_word(mut rng) % 12
                         for _ in 0u64 .. n {
@@ -340,8 +365,9 @@ fn encoder_eviction_waits_for_section_feedback() -> Result[(), ()] {
     b_decodes(mut dec, 4, b"\x03\x80\x10", b, b"\x84")
     let mut fields: List[qpack.Field] = list.new()
     let mut feedback: Bytes = list.new()
-    if let Error(Decompression) = qpack.decode(mut dec, 0, b"\x03\x00\x81", 4096, mut fields,
-        mut feedback) {} else {
+    if let Error(
+        Decompression,
+    ) = qpack.decode(mut dec, 0, b"\x03\x00\x81", 4096, mut fields, mut feedback) {} else {
         fail("an evicted absolute index still resolves")
     }
     Ok(())

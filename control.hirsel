@@ -15,12 +15,27 @@ pub opaque type Reader {
 pub fn reader(client: bool, max_settings: u32, max_priority: u32) -> Reader {
     let settings: u64 = int.widen(max_settings)
     let priority: u64 = int.widen(max_priority)
-    Reader(buf: list.with_capacity(order.max(settings, priority) + 16), skip: 0, client: client,
-        seen: false, goaway: None, max_push_id: 0, max_settings: settings, max_priority: priority)
+    Reader(
+        buf: list.with_capacity(order.max(settings, priority) + 16),
+        skip: 0,
+        client: client,
+        seen: false,
+        goaway: None,
+        max_push_id: 0,
+        max_settings: settings,
+        max_priority: priority,
+    )
 }
 
-fn read_event(client: bool, goaway: Option[u64], mut max_push_id: u64, kind: u64, input: Bytes,
-    at: u64, end: u64) -> Result[Option[Event], u64] {
+fn read_event(
+    client: bool,
+    goaway: Option[u64],
+    mut max_push_id: u64,
+    kind: u64,
+    input: Bytes,
+    at: u64,
+    end: u64,
+) -> Result[Option[Event], u64] {
     if kind == wire.FRAME_SETTINGS {
         let s = wire.read_settings(input, at, end)?
         if let Some(v) = wire.setting(s, wire.SETTINGS_ENABLE_CONNECT_PROTOCOL) {
@@ -88,13 +103,15 @@ fn frames(mut r: Reader, extension_signal: Option[u64], mut out: List[Event]) ->
         if !r.seen && h.kind != wire.FRAME_SETTINGS {
             return Error(wire.H3_MISSING_SETTINGS)
         }
-        if h.kind == wire.FRAME_HEADERS || h.kind == wire.FRAME_DATA || h.kind ==
-            wire.FRAME_PUSH_PROMISE || wire.reserved_frame(h.kind) || extension_signal == Some(
-            h.kind) {
+        if h.kind == wire.FRAME_HEADERS
+            || h.kind == wire.FRAME_DATA
+            || h.kind == wire.FRAME_PUSH_PROMISE
+            || wire.reserved_frame(h.kind)
+            || extension_signal == Some(h.kind) {
             return Error(wire.H3_FRAME_UNEXPECTED)
         }
-        let priority = h.kind == wire.FRAME_PRIORITY_UPDATE || h.kind ==
-            wire.FRAME_PRIORITY_UPDATE_PUSH
+        let priority = h.kind == wire.FRAME_PRIORITY_UPDATE
+            || h.kind == wire.FRAME_PRIORITY_UPDATE_PUSH
         if priority && r.client {
             return Error(wire.H3_FRAME_UNEXPECTED)
         }
@@ -109,8 +126,9 @@ fn frames(mut r: Reader, extension_signal: Option[u64], mut out: List[Event]) ->
             if h.len > r.max_priority {
                 return Error(wire.H3_EXCESSIVE_LOAD)
             }
-        } else if h.kind == wire.FRAME_GOAWAY || h.kind == wire.FRAME_MAX_PUSH_ID || h.kind ==
-            wire.FRAME_CANCEL_PUSH {
+        } else if h.kind == wire.FRAME_GOAWAY
+            || h.kind == wire.FRAME_MAX_PUSH_ID
+            || h.kind == wire.FRAME_CANCEL_PUSH {
             if h.len > 8 {
                 return Error(wire.H3_FRAME_ERROR)
             }
@@ -137,8 +155,14 @@ fn frames(mut r: Reader, extension_signal: Option[u64], mut out: List[Event]) ->
     }
 }
 
-pub fn receive(mut r: Reader, mut e: quic.Endpoint, c: quic.ConnectionHandle, id: quic.StreamId,
-    extension_signal: Option[u64], mut out: List[Event]) -> Result[(), u64] {
+pub fn receive(
+    mut r: Reader,
+    mut e: quic.Endpoint,
+    c: quic.ConnectionHandle,
+    id: quic.StreamId,
+    extension_signal: Option[u64],
+    mut out: List[Event],
+) -> Result[(), u64] {
     loop {
         let ended = stream.read_more(mut e, c, id, mut r.buf) ?=> |_| wire.H3_CLOSED_CRITICAL_STREAM
         let full = list.len(r.buf) == list.capacity(r.buf)
@@ -163,8 +187,12 @@ pub fn peer_streams() -> PeerStreams noalloc {
 }
 
 /// One stream of each critical type is allowed. This endpoint never promises or allows pushes.
-pub fn accept(mut p: PeerStreams, client: bool, id: quic.StreamId, kind: u64) -> Result[bool,
-    u64] noalloc {
+pub fn accept(
+    mut p: PeerStreams,
+    client: bool,
+    id: quic.StreamId,
+    kind: u64,
+) -> Result[bool, u64] noalloc {
     let seen = if kind == wire.STREAM_CONTROL {
         p.control
     } else if kind == wire.STREAM_QPACK_ENCODER {
@@ -172,11 +200,13 @@ pub fn accept(mut p: PeerStreams, client: bool, id: quic.StreamId, kind: u64) ->
     } else if kind == wire.STREAM_QPACK_DECODER {
         p.decoder
     } else if kind == wire.STREAM_PUSH {
-        return Error(if client {
-            wire.H3_ID_ERROR
-        } else {
-            wire.H3_STREAM_CREATION_ERROR
-        })
+        return Error(
+            if client {
+                wire.H3_ID_ERROR
+            } else {
+                wire.H3_STREAM_CREATION_ERROR
+            },
+        )
     } else {
         return Ok(false)
     }
@@ -206,8 +236,13 @@ pub fn critical(p: PeerStreams, id: quic.StreamId) -> Option[u64] noalloc {
     None
 }
 
-pub fn local_preludes(max_field: u64, capacity: u64, blocked: u64, enable_connect_protocol: bool,
-    extras: List[(u64, u64)]) -> List[Bytes] {
+pub fn local_preludes(
+    max_field: u64,
+    capacity: u64,
+    blocked: u64,
+    enable_connect_protocol: bool,
+    extras: List[(u64, u64)],
+) -> List[Bytes] {
     let mut pairs: List[(u64, u64)] = list.new()
     list.push(mut pairs, (wire.SETTINGS_QPACK_MAX_TABLE_CAPACITY, capacity))
     list.push(mut pairs, (wire.SETTINGS_QPACK_BLOCKED_STREAMS, blocked))
@@ -228,8 +263,13 @@ pub fn local_preludes(max_field: u64, capacity: u64, blocked: u64, enable_connec
 
 /// Read one bounded batch from the peer's QPACK encoder stream. True means the
 /// buffer filled and the stream may hold another batch.
-pub fn read_qpack_encoder(mut state: qpack.Decoder, mut e: quic.Endpoint, c: quic.ConnectionHandle,
-    id: quic.StreamId, mut buf: Bytes) -> Result[bool, u64] {
+pub fn read_qpack_encoder(
+    mut state: qpack.Decoder,
+    mut e: quic.Endpoint,
+    c: quic.ConnectionHandle,
+    id: quic.StreamId,
+    mut buf: Bytes,
+) -> Result[bool, u64] {
     let ended = stream.read_more(mut e, c, id, mut buf) ?=> |_| wire.H3_CLOSED_CRITICAL_STREAM
     let full = list.len(buf) == list.capacity(buf)
     let used = qpack.receive_encoder(mut state, buf) ?=> |_| wire.QPACK_ENCODER_STREAM_ERROR
@@ -245,8 +285,13 @@ pub fn read_qpack_encoder(mut state: qpack.Decoder, mut e: quic.Endpoint, c: qui
 
 /// Read one bounded batch from the peer's QPACK decoder stream. True means the
 /// buffer filled and the stream may hold another batch.
-pub fn read_qpack_decoder(mut state: qpack.Encoder, mut e: quic.Endpoint, c: quic.ConnectionHandle,
-    id: quic.StreamId, mut buf: Bytes) -> Result[bool, u64] {
+pub fn read_qpack_decoder(
+    mut state: qpack.Encoder,
+    mut e: quic.Endpoint,
+    c: quic.ConnectionHandle,
+    id: quic.StreamId,
+    mut buf: Bytes,
+) -> Result[bool, u64] {
     let ended = stream.read_more(mut e, c, id, mut buf) ?=> |_| wire.H3_CLOSED_CRITICAL_STREAM
     let full = list.len(buf) == list.capacity(buf)
     let used = qpack.receive_decoder(mut state, buf) ?=> |_| wire.QPACK_DECODER_STREAM_ERROR

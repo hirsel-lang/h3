@@ -12,8 +12,15 @@ type Table {
 }
 
 fn table(max_capacity: u64) -> Table noalloc {
-    Table(entries: list.new(), head: 0, len: 0, capacity: 0, max_capacity: max_capacity, used: 0,
-        inserts: 0)
+    Table(
+        entries: list.new(),
+        head: 0,
+        len: 0,
+        capacity: 0,
+        max_capacity: max_capacity,
+        used: 0,
+        inserts: 0,
+    )
 }
 
 fn table_entry(t: Table, absolute: u64) -> Option[View[Field]] in t noalloc {
@@ -94,8 +101,13 @@ fn encoded_count(required: u64, max_capacity: u64) -> u64 noalloc {
     required % (2 * (max_capacity / FIELD_OVERHEAD)) + 1
 }
 
-fn field_prefix(t: Table, input: Bytes, at: u64, end: u64, pending: Option[u64]) -> Result[(u64,
-    u64, u64), QpackError] noalloc {
+fn field_prefix(
+    t: Table,
+    input: Bytes,
+    at: u64,
+    end: u64,
+    pending: Option[u64],
+) -> Result[(u64, u64, u64), QpackError] noalloc {
     if at > end || end > list.len(input) {
         return Error(Decompression)
     }
@@ -164,8 +176,14 @@ fn blocked_index(d: Decoder, stream: u64) -> Option[u64] noalloc {
     None
 }
 
-pub fn decode(mut d: Decoder, stream: u64, input: Bytes, max_size: u64, mut fields: List[Field],
-    mut feedback: Bytes) -> Result[Section, QpackError] {
+pub fn decode(
+    mut d: Decoder,
+    stream: u64,
+    input: Bytes,
+    max_size: u64,
+    mut fields: List[Field],
+    mut feedback: Bytes,
+) -> Result[Section, QpackError] {
     let pending = blocked_index(d, stream)
     let known = match pending {
         Some(k) => Some(d.blocked[k].1),
@@ -201,14 +219,22 @@ pub fn cancel(mut d: Decoder, stream: u64, mut feedback: Bytes) {
     }
 }
 
-fn prefixed(input: Bytes, mut i: u64, end: u64, bits: u64) -> Result[Option[u64],
-    QpackError] noalloc {
+fn prefixed(
+    input: Bytes,
+    mut i: u64,
+    end: u64,
+    bits: u64,
+) -> Result[Option[u64], QpackError] noalloc {
     let v = field_coding.read_prefixed(input, mut i, end, bits) ?=> |_| EncoderStream
     Ok(v)
 }
 
-fn complete_string(input: Bytes, mut i: u64, end: u64, bits: u64) -> Result[bool,
-    QpackError] noalloc {
+fn complete_string(
+    input: Bytes,
+    mut i: u64,
+    end: u64,
+    bits: u64,
+) -> Result[bool, QpackError] noalloc {
     let Some(len) = prefixed(input, mut i, end, bits)? else {
         return Ok(false)
     }
@@ -219,8 +245,15 @@ fn complete_string(input: Bytes, mut i: u64, end: u64, bits: u64) -> Result[bool
     Ok(true)
 }
 
-fn insert_string(input: Bytes, mut i: u64, end: u64, bits: u64, h: u8, max: u64, mut out: Bytes) ->
-    Result[(), QpackError] {
+fn insert_string(
+    input: Bytes,
+    mut i: u64,
+    end: u64,
+    bits: u64,
+    h: u8,
+    max: u64,
+    mut out: Bytes,
+) -> Result[(), QpackError] {
     read_string(input, mut i, end, bits, h, max, mut out) ?=> |_| EncoderStream
     Ok(())
 }
@@ -320,14 +353,23 @@ pub opaque type Encoder {
 
 /// The encoding table starts empty and uses at most capacity and the peer's advertised
 /// maximum. pending_limit bounds the number of unacknowledged dynamic field sections.
-pub fn encoder(peer_capacity: u64, capacity: u64, blocked_limit: u64, pending_limit: u64) -> Result[
-    Encoder, QpackError] noalloc {
+pub fn encoder(
+    peer_capacity: u64,
+    capacity: u64,
+    blocked_limit: u64,
+    pending_limit: u64,
+) -> Result[Encoder, QpackError] noalloc {
     if peer_capacity > wire.MAX_VARINT || blocked_limit > wire.MAX_VARINT {
         return Error(EncoderStream)
     }
-    Ok(Encoder(table: table(peer_capacity), capacity: order.min(capacity, peer_capacity),
-        peer_known: 0, blocked_limit: blocked_limit, pending_limit: pending_limit,
-        pending: list.new()))
+    Ok(Encoder(
+        table: table(peer_capacity),
+        capacity: order.min(capacity, peer_capacity),
+        peer_known: 0,
+        blocked_limit: blocked_limit,
+        pending_limit: pending_limit,
+        pending: list.new(),
+    ))
 }
 
 fn can_block(e: Encoder, stream: u64) -> bool noalloc {
@@ -361,8 +403,13 @@ fn can_block(e: Encoder, stream: u64) -> bool noalloc {
     blocked < e.blocked_limit
 }
 
-fn write_insert(f: Field, static_name: Option[u64], dynamic_name: Option[u64], huffman: bool,
-    mut instructions: Bytes) {
+fn write_insert(
+    f: Field,
+    static_name: Option[u64],
+    dynamic_name: Option[u64],
+    huffman: bool,
+    mut instructions: Bytes,
+) {
     if let Some(i) = static_name {
         field_coding.write_prefixed(i, 6, 0xc0, mut instructions)
     } else if let Some(i) = dynamic_name {
@@ -440,8 +487,13 @@ fn fits_after_eviction(t: Table, capacity: u64, size: u64, protected: u64) -> bo
 
 /// Encode a section and any encoder stream additions. Returns true if the section
 /// carries references that need acknowledgment. Keep those references until feedback.
-pub fn encode(mut e: Encoder, stream: u64, fields: List[Field], mut instructions: Bytes,
-    mut out: Bytes) -> Result[bool, QpackError] {
+pub fn encode(
+    mut e: Encoder,
+    stream: u64,
+    fields: List[Field],
+    mut instructions: Bytes,
+    mut out: Bytes,
+) -> Result[bool, QpackError] {
     if e.capacity < FIELD_OVERHEAD {
         encode_section(fields, mut out)
         return Ok(false)
@@ -460,8 +512,14 @@ pub fn encode(mut e: Encoder, stream: u64, fields: List[Field], mut instructions
             let (existing, dynamic_name) = find_dynamic(e.table, f)
             index = existing
             // Paths commonly have unique or request-specific values.
-            if index == None && f.name != string.as_bytes(":path") && fits_after_eviction(e.table,
-                e.capacity, field_size(f), order.min(protected, oldest)) {
+            if index == None
+                && f.name != string.as_bytes(":path")
+                && fits_after_eviction(
+                    e.table,
+                    e.capacity,
+                    field_size(f),
+                    order.min(protected, oldest),
+                ) {
                 if e.table.capacity == 0 {
                     field_coding.write_prefixed(e.capacity, 5, 0x20, mut instructions)
                     e.table.capacity = e.capacity
