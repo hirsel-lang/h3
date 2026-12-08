@@ -1,7 +1,7 @@
 # HTTP/3 for Hirsel
 
 `hirsel.ai/h3` provides HTTP/3 request and response streams over `hirsel.ai/quic`,
-QPACK field compression, and RFC 9218 priorities. It requires Hirsel 0.4.4.
+QPACK field compression, and RFC 9218 priorities. It requires Hirsel 0.5.0.
 
 Call `h3.start` on a QUIC connection negotiated with ALPN `h3`. Feed that
 connection's QUIC events to `h3.receive`. The server receives a decoded request,

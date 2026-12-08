@@ -25,10 +25,10 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/bitpack",
                 major: 1,
-                root: "sha256:fd8965f3285d418d92a77a72f13fec1166fd287a48ddbdaaf9a6a02c5b851416",
+                root: "sha256:7769b6fbfc53a268f4d10aae89e7ba9e9e9b755396f04efecba3a11bf44be662",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/bitpack",
-                    rev: "0d14540a5197a5ca7c7786be5d10043b02a8585d",
+                    rev: "82bd41f6ba36ab00f6061e5ea61afc8c9b6e8b13",
                     reference: None,
                     dir: None,
                 ),
@@ -40,10 +40,10 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/quic",
                 major: 1,
-                root: "sha256:6456de9e46d3f2bfa68052af8150ae258fda8cff3bf88c60f16c4ed30ddca29d",
+                root: "sha256:77f8e638e6104a4500e4c2dc023464884ae826d88bee86dfe459ff7c3d192397",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/quic",
-                    rev: "c838d04bf9d2160786e7e2ff8646dfad93917054",
+                    rev: "01446fb4207c422377d00481662633edaca13742",
                     reference: None,
                     dir: None,
                 ),
