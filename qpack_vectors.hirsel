@@ -48,3 +48,7 @@ pkg fn example_reuse_name(f: Field, rel: u64) -> Bytes {
     write_insert(f, None, Some(rel), false, mut out)
     take out
 }
+
+pkg fn static_lookup(name: Bytes, value: Bytes) -> (Option[u64], Option[u64]) noalloc {
+    find_static(name, value)
+}

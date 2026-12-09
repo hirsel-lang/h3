@@ -108,3 +108,91 @@ const STATIC_ENTRIES: Inline[
     (1982, 15, 1997, 4),
     (2001, 15, 2016, 10),
 ]
+
+const STATIC_MAX_NAME_LEN: u64 = 32
+
+const STATIC_DISTINCT_NAMES: u64 = 52
+
+type StaticIndex {
+    /// For each name length 0..=32: (offset into names, count of distinct names of this length).
+    by_len: Inline[(u8, u8), 33],
+    /// Distinct names grouped by length: (first STATIC_ENTRIES index, offset into vals, value count).
+    names: Inline[(u8, u8, u8), 52],
+    /// All 99 STATIC_ENTRIES indices grouped by distinct name in ascending entry order.
+    vals: Inline[u8, 99],
+}
+
+const STATIC_INDEX: StaticIndex = build_static_index()
+
+fn build_static_index() -> StaticIndex noalloc {
+    let text = string.as_bytes(STATIC_TEXT)
+    let mut first_idx: Inline[u8, 52] = [0; 52]
+    let mut name_len: Inline[u8, 52] = [0; 52]
+    let mut name_val_count: Inline[u8, 52] = [0; 52]
+    let mut entry_name_id: Inline[u8, 99] = [0; 99]
+    let mut len_counts: Inline[u8, 33] = [0; 33]
+    let mut distinct: u64 = 0
+    for i in 0u64 .. STATIC_COUNT {
+        let (na, nl, _, _) = STATIC_ENTRIES[i]
+        let a: u64 = int.widen(na)
+        let l: u64 = int.widen(nl)
+        assert(l <= STATIC_MAX_NAME_LEN)
+        let slice = list.slice(text, a, a + l)
+        let mut found: Option[u64] = None
+        for k in 0u64 .. distinct {
+            if name_len[k] == nl {
+                let first: u64 = int.widen(first_idx[k])
+                let (fa, _, _, _) = STATIC_ENTRIES[first]
+                let fa_u64: u64 = int.widen(fa)
+                if list.slice(text, fa_u64, fa_u64 + l) == slice {
+                    found = Some(k)
+                    break
+                }
+            }
+        }
+        let id = if let Some(k) = found {
+            k
+        } else {
+            let next = distinct
+            first_idx[next] = int.narrow(i)
+            name_len[next] = nl
+            len_counts[l] = len_counts[l] + 1
+            distinct += 1
+            next
+        }
+        entry_name_id[i] = int.narrow(id)
+        name_val_count[id] = name_val_count[id] + 1
+    }
+    assert(distinct == STATIC_DISTINCT_NAMES)
+    let mut by_len: Inline[(u8, u8), 33] = [(0, 0); 33]
+    let mut name_cursor: Inline[u8, 33] = [0; 33]
+    let mut off: u64 = 0
+    for l in 0u64 .. 33 {
+        let c = len_counts[l]
+        by_len[l] = (int.narrow(off), c)
+        name_cursor[l] = int.narrow(off)
+        off += int.widen(c)
+    }
+    assert(off == STATIC_DISTINCT_NAMES)
+    let mut names: Inline[(u8, u8, u8), 52] = [(0, 0, 0); 52]
+    let mut val_cursor: Inline[u8, 52] = [0; 52]
+    let mut val_off: u64 = 0
+    for k in 0u64 .. STATIC_DISTINCT_NAMES {
+        let l: u64 = int.widen(name_len[k])
+        let slot: u64 = int.widen(name_cursor[l])
+        name_cursor[l] = name_cursor[l] + 1
+        let vc = name_val_count[k]
+        names[slot] = (first_idx[k], int.narrow(val_off), vc)
+        val_cursor[k] = int.narrow(val_off)
+        val_off += int.widen(vc)
+    }
+    assert(val_off == STATIC_COUNT)
+    let mut vals: Inline[u8, 99] = [0; 99]
+    for i in 0u64 .. STATIC_COUNT {
+        let k: u64 = int.widen(entry_name_id[i])
+        let vslot: u64 = int.widen(val_cursor[k])
+        val_cursor[k] = val_cursor[k] + 1
+        vals[vslot] = int.narrow(i)
+    }
+    StaticIndex(by_len: by_len, names: names, vals: vals)
+}

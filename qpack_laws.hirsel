@@ -396,3 +396,116 @@ fn encoder_enforces_the_peers_blocked_stream_limit() -> Result[(), ()] {
     assert(instructions == b"" && section == b"\x02\x00\x80")
     Ok(())
 }
+
+fn linear_find_static(name: Bytes, value: Bytes) -> (Option[u64], Option[u64]) {
+    let mut by_name: Option[u64] = None
+    let mut entry_name: Bytes = list.new()
+    let mut entry_value: Bytes = list.new()
+    for i in 0u64 .. qpack.STATIC_COUNT {
+        list.clear(mut entry_name)
+        qpack.push_static_name(i, mut entry_name)
+        if entry_name == name {
+            list.clear(mut entry_value)
+            qpack.push_static_value(i, mut entry_value)
+            if entry_value == value {
+                return (Some(i), Some(i))
+            }
+            if let None = by_name {
+                by_name = Some(i)
+            }
+        }
+    }
+    (None, by_name)
+}
+
+fn check_static_lookup_parity(name: Bytes, value: Bytes) -> (Option[u64], Option[u64]) {
+    let expected = linear_find_static(name, value)
+    let actual = result.unwrap(
+        bound bytes 0 {
+            qpack.static_lookup(name, value)
+        },
+    )
+    assert(actual == expected)
+    actual
+}
+
+/// The length-indexed static lookup matches a linear scan of all 99 RFC 9204 entries
+/// for every exact match, every name-only match (including non-contiguous multi-value
+/// names), and misses across empty, colliding, mixed-case, and over-long lengths.
+@test
+fn static_lookup_matches_linear_scan() -> Result[(), ()] {
+    let mut name: Bytes = list.new()
+    let mut value: Bytes = list.new()
+    let mut alt_value: Bytes = list.new()
+    let mut mutated_name: Bytes = list.new()
+    for i in 0u64 .. qpack.STATIC_COUNT {
+        list.clear(mut name)
+        list.clear(mut value)
+        qpack.push_static_name(i, mut name)
+        qpack.push_static_value(i, mut value)
+        // Exact match for every static entry.
+        assert(check_static_lookup_parity(name, value) == (Some(i), Some(i)))
+        // Name-only match with non-matching value, empty value, extended value, and same-length mismatch.
+        let (miss_exact, miss_name) = check_static_lookup_parity(name, b"__no_such_qpack_value__")
+        assert(miss_exact == None)
+        if let Some(first) = miss_name {
+            assert(first <= i)
+        } else {
+            fail("known static name must produce a name-only match")
+        }
+        let _ = check_static_lookup_parity(name, b"")
+        list.clear(mut alt_value)
+        list.append(mut alt_value, value)
+        list.push(mut alt_value, b'x')
+        let _ = check_static_lookup_parity(name, alt_value)
+        list.clear(mut alt_value)
+        if list.len(value) == 0 {
+            list.push(mut alt_value, b'!')
+        } else {
+            list.append(mut alt_value, value)
+            let last = list.len(alt_value) - 1
+            alt_value[last] = alt_value[last] ^ 0x01
+        }
+        let _ = check_static_lookup_parity(name, alt_value)
+        // Single-byte mutated names at the exact same length (colliding bucket).
+        list.clear(mut mutated_name)
+        list.append(mut mutated_name, name)
+        mutated_name[0] = mutated_name[0] ^ 0x20
+        let _ = check_static_lookup_parity(mutated_name, value)
+        list.clear(mut mutated_name)
+        list.append(mut mutated_name, name)
+        let nlast = list.len(mutated_name) - 1
+        mutated_name[nlast] = mutated_name[nlast] ^ 0x01
+        let _ = check_static_lookup_parity(mutated_name, value)
+    }
+    // Misses across lengths 0..=40 plus long impossible lengths (48, 64, 80).
+    let mut probe: Bytes = list.new()
+    for len in 0u64 .. 41 {
+        list.clear(mut probe)
+        for _ in 0u64 .. len {
+            list.push(mut probe, b'z')
+        }
+        assert(check_static_lookup_parity(probe, b"") == (None, None))
+        assert(check_static_lookup_parity(probe, b"200") == (None, None))
+    }
+    for len in [48u64, 64u64, 80u64] {
+        list.clear(mut probe)
+        for _ in 0u64 .. len {
+            list.push(mut probe, b'x')
+        }
+        assert(check_static_lookup_parity(probe, b"v") == (None, None))
+    }
+    // Mixed-case variants of real static names must miss (QPACK static names are lowercase).
+    for mixed in [
+        b":Method",
+        b":Status",
+        b"Age",
+        b"Content-Type",
+        b"Accept-Encoding",
+        b"Access-Control-Allow-Credentials",
+        b"X-Frame-Options",
+    ] {
+        assert(check_static_lookup_parity(mixed, b"200") == (None, None))
+    }
+    Ok(())
+}
