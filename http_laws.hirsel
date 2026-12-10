@@ -525,7 +525,7 @@ fn priority_order(early: bool) -> List[quic.StreamId] {
         settle(mut client, mut server, 1000000)
         if let Some(conn) = view server.h {
             assert(h3.has_priority_update(conn, b))
-            assert(h3.stream_priority(conn, b) == Some(absprio.priority(0, false)))
+            assert(h3.stream_priority(conn, b) == Some(http_wire.priority.priority(0, false)))
             assert(h3.stream_priority(conn, a) == None)
         } else {
             fail("missing server")
@@ -544,17 +544,23 @@ fn priority_order(early: bool) -> List[quic.StreamId] {
     }
     if let Some(mut conn) = server.h {
         assert(!h3.has_priority_update(conn, a))
-        assert(h3.stream_priority(conn, a) == Some(absprio.priority(2, false)))
+        assert(h3.stream_priority(conn, a) == Some(http_wire.priority.priority(2, false)))
         assert(h3.has_priority_update(conn, b))
         let route = if early {
-            absprio.priority(1, false)
+            http_wire.priority.priority(1, false)
         } else {
-            absprio.priority(0, false)
+            http_wire.priority.priority(0, false)
         }
         result.unwrap(h3.set_default_priority(mut conn, mut server.q, a, route))
-        result.unwrap(h3.set_default_priority(mut conn, mut server.q, b, absprio.priority(7, true)))
+        result
+            .unwrap(h3.set_default_priority(
+            mut conn,
+            mut server.q,
+            b,
+            http_wire.priority.priority(7, true),
+        ))
         assert(h3.stream_priority(conn, a) == Some(route))
-        assert(h3.stream_priority(conn, b) == Some(absprio.priority(0, false)))
+        assert(h3.stream_priority(conn, b) == Some(http_wire.priority.priority(0, false)))
     }
     list.clear(mut client.raw)
     answer(mut server, a, 200, list.new(), true)
@@ -589,16 +595,16 @@ fn priority_update_overrides_header_in_both_arrival_orders() -> Result[(), ()] {
 fn absprio_scheduler_and_parser_match_rfc_9218() -> Result[(), ()] {
     let priorities = [b"", b"u=0, i", b"u=6, i=?0, unknown=1", b"u=99, i", b"u=1, bad syntax!"]
     let expected = [
-        absprio.default(),
-        absprio.priority(0, true),
-        absprio.priority(6, false),
-        absprio.priority(3, true),
-        absprio.default(),
+        http_wire.priority.default(),
+        http_wire.priority.priority(0, true),
+        http_wire.priority.priority(6, false),
+        http_wire.priority.priority(3, true),
+        http_wire.priority.default(),
     ]
     for i in 0u64 .. 5 {
         let parsed = result.unwrap(
             bound bytes 0 {
-                absprio.parse(priorities[i])
+                http_wire.priority.parse(priorities[i])
             },
         )
         assert(parsed == expected[i])
@@ -606,16 +612,16 @@ fn absprio_scheduler_and_parser_match_rfc_9218() -> Result[(), ()] {
     let mut field: Bytes = list.with_capacity(6)
     result.unwrap(
         bound bytes 0 {
-            absprio.format(absprio.priority(0, true), mut field)
+            http_wire.priority.format(http_wire.priority.priority(0, true), mut field)
         },
     )
     assert(field == b"u=0, i")
     let mut s = absprio.scheduler()
-    absprio.activate(mut s, 8, absprio.priority(2, false))
-    absprio.activate(mut s, 4, absprio.priority(2, false))
-    absprio.activate(mut s, 12, absprio.priority(2, true))
-    absprio.activate(mut s, 16, absprio.priority(2, true))
-    absprio.activate(mut s, 20, absprio.priority(5, false))
+    absprio.activate(mut s, 8, http_wire.priority.priority(2, false))
+    absprio.activate(mut s, 4, http_wire.priority.priority(2, false))
+    absprio.activate(mut s, 12, http_wire.priority.priority(2, true))
+    absprio.activate(mut s, 16, http_wire.priority.priority(2, true))
+    absprio.activate(mut s, 20, http_wire.priority.priority(5, false))
     // Non-incremental ascending stream ID first, staying on 4 until deactivated.
     assert(
         result.unwrap(
@@ -679,7 +685,7 @@ fn absprio_scheduler_and_parser_match_rfc_9218() -> Result[(), ()] {
     // Reprioritizing 20 to urgency 0 preempts urgency 2.
     result.unwrap(
         bound bytes 0 {
-            absprio.set_priority(mut s, 20, absprio.priority(0, false))
+            absprio.set_priority(mut s, 20, http_wire.priority.priority(0, false))
         },
     )
     assert(

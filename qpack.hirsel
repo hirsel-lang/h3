@@ -35,14 +35,16 @@ pub fn push_static_value(i: u64, mut out: Bytes) {
     list.append(mut out, list.slice(string.as_bytes(STATIC_TEXT), c, d))
 }
 
-fn coding_error(take e: field_coding.CodingError) -> QpackError noalloc {
+fn coding_error(take e: http_wire.field_coding.CodingError) -> QpackError noalloc {
     match e {
         Malformed => Decompression,
         TooLong => TooLarge,
     }
 }
 
-fn need(r: Result[Option[u64], field_coding.CodingError]) -> Result[u64, QpackError] noalloc {
+fn need(
+    r: Result[Option[u64], http_wire.field_coding.CodingError],
+) -> Result[u64, QpackError] noalloc {
     match r {
         Ok(Some(n)) => Ok(n),
         Ok(None) => Error(Decompression),
@@ -65,13 +67,13 @@ fn read_string(
     }
     let huffman = input[at] & h_bit != 0
     let mut i = at
-    let len = need(field_coding.read_prefixed(input, mut i, end, bits))?
+    let len = need(http_wire.field_coding.read_prefixed(input, mut i, end, bits))?
     if len > end - i {
         return Error(Decompression)
     }
     if huffman {
         result.map_err(
-            field_coding.huffman_decode(input, i, i + len, limit, mut out),
+            http_wire.field_coding.huffman_decode(input, i, i + len, limit, mut out),
             coding_error,
         )?
     } else {
@@ -85,12 +87,12 @@ fn read_string(
 }
 
 fn write_string(s: Bytes, bits: u64, flags: u8, h_bit: u8, mut out: Bytes) {
-    let h = field_coding.huffman_len(s)
+    let h = http_wire.field_coding.huffman_len(s)
     if h < list.len(s) {
-        field_coding.write_prefixed(h, bits, flags | h_bit, mut out)
-        field_coding.huffman_encode(s, mut out)
+        http_wire.field_coding.write_prefixed(h, bits, flags | h_bit, mut out)
+        http_wire.field_coding.huffman_encode(s, mut out)
     } else {
-        field_coding.write_prefixed(list.len(s), bits, flags, mut out)
+        http_wire.field_coding.write_prefixed(list.len(s), bits, flags, mut out)
         list.append(mut out, s)
     }
 }
@@ -148,7 +150,7 @@ fn write_literal(s: Bytes, bits: u64, flags: u8, h_bit: u8, huffman: bool, mut o
     if huffman {
         write_string(s, bits, flags, h_bit, mut out)
     } else {
-        field_coding.write_prefixed(list.len(s), bits, flags, mut out)
+        http_wire.field_coding.write_prefixed(list.len(s), bits, flags, mut out)
         list.append(mut out, s)
     }
 }
@@ -165,7 +167,7 @@ fn write_static_field(f: Field, huffman: bool, mut out: Bytes) {
     let never = sensitive(f.name)
     if let Some(i) = exact {
         if !never {
-            field_coding.write_prefixed(i, 6, 0xc0, mut out)
+            http_wire.field_coding.write_prefixed(i, 6, 0xc0, mut out)
             return
         }
     }
@@ -175,7 +177,7 @@ fn write_static_field(f: Field, huffman: bool, mut out: Bytes) {
         } else {
             0x50u8
         }
-        field_coding.write_prefixed(i, 4, flags, mut out)
+        http_wire.field_coding.write_prefixed(i, 4, flags, mut out)
     } else {
         let flags = if never {
             0x30u8
@@ -277,7 +279,7 @@ fn decode_fields(
         let mut indexed: Option[Field] = None
         if b & 0x80 != 0 {
             let is_static = b & 0x40 != 0
-            let rel = need(field_coding.read_prefixed(input, mut i, end, 6))?
+            let rel = need(http_wire.field_coding.read_prefixed(input, mut i, end, 6))?
             let index = if is_static {
                 rel
             } else {
@@ -286,7 +288,7 @@ fn decode_fields(
             indexed = Some(named(t, is_static, index)?)
         } else if b & 0x40 != 0 {
             let is_static = b & 0x10 != 0
-            let rel = need(field_coding.read_prefixed(input, mut i, end, 4))?
+            let rel = need(http_wire.field_coding.read_prefixed(input, mut i, end, 4))?
             let index = if is_static {
                 rel
             } else {
@@ -296,10 +298,10 @@ fn decode_fields(
         } else if b & 0x20 != 0 {
             read_string(input, mut i, end, 3, 0x08, left(used, max_size), mut name)?
         } else if b & 0x10 != 0 {
-            let rel = need(field_coding.read_prefixed(input, mut i, end, 4))?
+            let rel = need(http_wire.field_coding.read_prefixed(input, mut i, end, 4))?
             indexed = Some(named(t, false, dynamic_ref(base, rel, required, true)?)?)
         } else {
-            let rel = need(field_coding.read_prefixed(input, mut i, end, 3))?
+            let rel = need(http_wire.field_coding.read_prefixed(input, mut i, end, 3))?
             name = copy_name(t, false, dynamic_ref(base, rel, required, true)?)?
         }
         if let Some(take f) = indexed {

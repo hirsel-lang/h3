@@ -10,7 +10,7 @@ pkg fn literal_section(fields: List[Field], huffman: bool) -> Bytes {
 pkg fn example_inserts(cap: u64, fields: List[Field]) -> Bytes {
     let mut out: Bytes = list.new()
     if cap != 0 {
-        field_coding.write_prefixed(cap, 5, 0x20, mut out)
+        http_wire.field_coding.write_prefixed(cap, 5, 0x20, mut out)
     }
     for f in fields {
         let (_, static_name) = find_static(f.name, f.value)
@@ -39,7 +39,7 @@ pkg fn example_b4(cap: u64) -> Bytes {
 
 pkg fn example_duplicate(rel: u64) -> Bytes {
     let mut out: Bytes = list.new()
-    field_coding.write_prefixed(rel, 5, 0, mut out)
+    http_wire.field_coding.write_prefixed(rel, 5, 0, mut out)
     take out
 }
 

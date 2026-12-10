@@ -1,5 +1,8 @@
 /// RFC 9114 control-stream events. An extension can inspect unrecognized SETTINGS values.
-pub type Event = Settings(wire.Settings) | Goaway(u64) | PriorityUpdate(u64, absprio.Priority)
+pub type Event =
+    Settings(wire.Settings)
+    | Goaway(u64)
+    | PriorityUpdate(u64, http_wire.priority.Priority)
 
 pub opaque type Reader {
     buf: Bytes,
@@ -56,7 +59,7 @@ fn read_event(
         if kind == wire.FRAME_PRIORITY_UPDATE_PUSH || id % 4 != 0 {
             return Error(wire.H3_ID_ERROR)
         }
-        return Ok(Some(PriorityUpdate(id, absprio.parse(list.slice(input, i, end)))))
+        return Ok(Some(PriorityUpdate(id, http_wire.priority.parse(list.slice(input, i, end)))))
     }
     if i != end {
         return Error(wire.H3_FRAME_ERROR)

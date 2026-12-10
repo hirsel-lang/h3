@@ -57,7 +57,7 @@ type Exchange {
     sent_final: bool,
     sent_fin: bool,
     tx_done: bool,
-    priority: Option[absprio.Priority],
+    priority: Option[http_wire.priority.Priority],
     priority_updated: bool
 }
 
@@ -93,7 +93,7 @@ pub opaque type Connection {
     prefixes: List[Prefix],
     queued: u64,
     next_peer_request: u64,
-    updates: List[(u64, absprio.Priority)]
+    updates: List[(u64, http_wire.priority.Priority)]
 }
 
 fn u32_size(n: u32) -> u64 noalloc {
@@ -255,7 +255,7 @@ fn apply_priority(
     mut e: quic.Endpoint,
     handle: quic.ConnectionHandle,
     id: quic.StreamId,
-    p: absprio.Priority,
+    p: http_wire.priority.Priority,
 ) noalloc {
     let quic.StreamId(n) = id
     let tie = if p.incremental {
@@ -289,7 +289,7 @@ fn update_priority(
     mut h: Connection,
     mut e: quic.Endpoint,
     n: u64,
-    p: absprio.Priority,
+    p: http_wire.priority.Priority,
 ) -> Result[(), u64] {
     let id: quic.StreamId = StreamId(n)
     if let Some(k) = find(h, id) {
@@ -326,12 +326,15 @@ fn start_exchange(mut h: Connection, id: quic.StreamId) {
 }
 
 /// The effective priority of an exchange or its buffered early update.
-pub fn stream_priority(h: Connection, id: quic.StreamId) -> Option[absprio.Priority] noalloc {
+pub fn stream_priority(
+    h: Connection,
+    id: quic.StreamId,
+) -> Option[http_wire.priority.Priority] noalloc {
     if let Some(k) = find(h, id) {
         return Some(
             match h.exchanges[k].priority {
                 Some(p) => p,
-                None => absprio.default(),
+                None => http_wire.priority.default(),
             },
         )
     }
@@ -357,7 +360,7 @@ pub fn set_default_priority(
     mut h: Connection,
     mut e: quic.Endpoint,
     id: quic.StreamId,
-    p: absprio.Priority,
+    p: http_wire.priority.Priority,
 ) -> Result[(), Error] noalloc {
     let Some(k) = find(h, id) else {
         return Error(State)
@@ -366,7 +369,7 @@ pub fn set_default_priority(
         return Error(State)
     }
     if !h.exchanges[k].priority_updated {
-        if p.urgency > absprio.MAX_URGENCY {
+        if p.urgency > http_wire.priority.MAX_URGENCY {
             return Error(Message)
         }
         h.exchanges[k].priority = Some(p)
@@ -375,7 +378,7 @@ pub fn set_default_priority(
     Ok(())
 }
 
-fn request_priority(fields: List[qpack.Field]) -> absprio.Priority {
+fn request_priority(fields: List[qpack.Field]) -> http_wire.priority.Priority {
     let mut first: Option[u64] = None
     let mut combined: Bytes = list.new()
     for i in 0u64 .. list.len(fields) {
@@ -394,12 +397,12 @@ fn request_priority(fields: List[qpack.Field]) -> absprio.Priority {
         }
     }
     if list.len(combined) != 0 {
-        return absprio.parse(combined)
+        return http_wire.priority.parse(combined)
     }
     if let Some(n) = first {
-        return absprio.parse(fields[n].value)
+        return http_wire.priority.parse(fields[n].value)
     }
-    absprio.default()
+    http_wire.priority.default()
 }
 
 fn on_settings(mut h: Connection, settings: wire.Settings) -> Result[(), u64] noalloc {
@@ -1185,7 +1188,7 @@ pub fn update(
     mut h: Connection,
     mut e: quic.Endpoint,
     id: quic.StreamId,
-    p: absprio.Priority,
+    p: http_wire.priority.Priority,
 ) -> Result[(), Error] {
     if !h.client || h.peer_goaway != None {
         return Error(State)
@@ -1194,7 +1197,7 @@ pub fn update(
     if n % 4 != 0 {
         return Error(Message)
     }
-    let (value, len) = absprio.field_value(p)
+    let (value, len) = http_wire.priority.field_value(p)
     let frame = wire.priority_update(n, bytebuf.view_inline(value, 0, len))
     let ctrl_stream = h.local[0]
     send_prefix(mut h, mut e, ctrl_stream, take frame, false)

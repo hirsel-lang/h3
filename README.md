@@ -19,6 +19,7 @@ exchanges have drained. If a response fails partway through, call
 Call `h3.set_default_priority` when applying a route's priority. It preserves
 any PRIORITY_UPDATE the client sent, including one received before its request
 headers. Read the effective priority with `h3.stream_priority`.
+Construct priority values with `http_wire.priority.priority`.
 
 A server advertises and accepts Extended CONNECT only when
 `h3.Limits.enable_connect_protocol` is true. It defaults to false.

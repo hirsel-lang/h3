@@ -159,7 +159,7 @@ fn decoder_stays_within_advertised_bounds() -> Result[(), ()] {
     for cap in [64u64, 96u64, 128u64, 220u64] {
         let mut d = result.unwrap(qpack.decoder(cap, 2))
         let mut setter: Bytes = list.new()
-        field_coding.write_prefixed(cap, 5, 0x20, mut setter)
+        http_wire.field_coding.write_prefixed(cap, 5, 0x20, mut setter)
         assert(result.unwrap(qpack.receive_encoder(mut d, setter)) == list.len(setter))
         // Each entry occupies 34 bytes, so each table can only retain floor(cap / 34).
         for i in 0u64 .. 64 {
@@ -167,7 +167,7 @@ fn decoder_stays_within_advertised_bounds() -> Result[(), ()] {
             assert(qpack.decoder_usage(d) == (order.min(i + 1, cap / 34) * 34, i + 1, 0))
         }
         let mut pending: Bytes = list.new()
-        field_coding.write_prefixed(65 % (2 * (cap / 32)) + 1, 8, 0, mut pending)
+        http_wire.field_coding.write_prefixed(65 % (2 * (cap / 32)) + 1, 8, 0, mut pending)
         list.append(mut pending, b"\x00\x80")
         let mut out: List[qpack.Field] = list.new()
         let mut ack: Bytes = list.new()
@@ -238,7 +238,7 @@ fn seeded_peer_never_exceeds_qpack_bounds() -> Result[(), ()] {
                     } else {
                         next_word(mut rng) % (cap + 1)
                     }
-                    field_coding.write_prefixed(target, 5, 0x20, mut buf)
+                    http_wire.field_coding.write_prefixed(target, 5, 0x20, mut buf)
                     let res = qpack.receive_encoder(mut d, buf)
                     if target > cap {
                         if let Error(EncoderStream) = res {} else {
@@ -253,11 +253,11 @@ fn seeded_peer_never_exceeds_qpack_bounds() -> Result[(), ()] {
                     let nlen = 1 + next_word(mut rng) % 24
                     let vlen = 1 + next_word(mut rng) % 48
                     let mut buf: Bytes = list.new()
-                    field_coding.write_prefixed(nlen, 5, 0x40, mut buf)
+                    http_wire.field_coding.write_prefixed(nlen, 5, 0x40, mut buf)
                     for _ in 0u64 .. nlen {
                         list.push(mut buf, b'a' + int.narrow(next_word(mut rng) % 26))
                     }
-                    field_coding.write_prefixed(vlen, 7, 0x00, mut buf)
+                    http_wire.field_coding.write_prefixed(vlen, 7, 0x00, mut buf)
                     for _ in 0u64 .. vlen {
                         list.push(mut buf, b'0' + int.narrow(next_word(mut rng) % 10))
                     }
@@ -266,9 +266,19 @@ fn seeded_peer_never_exceeds_qpack_bounds() -> Result[(), ()] {
                     // Duplicate or static-name insert with valid or out-of-range index.
                     let mut buf: Bytes = list.new()
                     if next_word(mut rng) % 2 == 0 {
-                        field_coding.write_prefixed(next_word(mut rng) % 16, 5, 0x00, mut buf)
+                        http_wire.field_coding.write_prefixed(
+                            next_word(mut rng) % 16,
+                            5,
+                            0x00,
+                            mut buf,
+                        )
                     } else {
-                        field_coding.write_prefixed(next_word(mut rng) % 120, 6, 0xc0, mut buf)
+                        http_wire.field_coding.write_prefixed(
+                            next_word(mut rng) % 120,
+                            6,
+                            0xc0,
+                            mut buf,
+                        )
                         list.append(mut buf, b"\x02ok")
                     }
                     let _ = qpack.receive_encoder(mut d, buf)
@@ -281,7 +291,7 @@ fn seeded_peer_never_exceeds_qpack_bounds() -> Result[(), ()] {
                     if max_entries > 0 {
                         let future = inserts + 1 + next_word(mut rng) % max_entries
                         let encoded = future % (2 * max_entries) + 1
-                        field_coding.write_prefixed(encoded, 8, 0, mut section)
+                        http_wire.field_coding.write_prefixed(encoded, 8, 0, mut section)
                         list.append(mut section, b"\x00\x80")
                     } else {
                         list.append(mut section, b"\x01\x00\x80")

@@ -112,7 +112,7 @@ fn field_prefix(
         return Error(Decompression)
     }
     let mut i = at
-    let encoded = need(field_coding.read_prefixed(input, mut i, end, 8))?
+    let encoded = need(http_wire.field_coding.read_prefixed(input, mut i, end, 8))?
     let required = match pending {
         Some(required) if encoded == encoded_count(required, t.max_capacity) => required,
         Some(_) => return Error(Decompression),
@@ -122,7 +122,7 @@ fn field_prefix(
         return Error(Decompression)
     }
     let negative = input[i] & 0x80 != 0
-    let delta = need(field_coding.read_prefixed(input, mut i, end, 7))?
+    let delta = need(http_wire.field_coding.read_prefixed(input, mut i, end, 7))?
     if negative {
         if delta >= required {
             return Error(Decompression)
@@ -204,7 +204,7 @@ pub fn decode(
     }
     decode_fields(d.table, input, start, list.len(input), max_size, required, base, mut fields)?
     if required != 0 {
-        field_coding.write_prefixed(stream, 7, 0x80, mut feedback)
+        http_wire.field_coding.write_prefixed(stream, 7, 0x80, mut feedback)
     }
     Ok(Decoded)
 }
@@ -215,7 +215,7 @@ pub fn cancel(mut d: Decoder, stream: u64, mut feedback: Bytes) {
         let _ = list.remove(mut d.blocked, k)
     }
     if d.table.max_capacity != 0 {
-        field_coding.write_prefixed(stream, 6, 0x40, mut feedback)
+        http_wire.field_coding.write_prefixed(stream, 6, 0x40, mut feedback)
     }
 }
 
@@ -225,7 +225,7 @@ fn prefixed(
     end: u64,
     bits: u64,
 ) -> Result[Option[u64], QpackError] noalloc {
-    let v = field_coding.read_prefixed(input, mut i, end, bits) ?=> |_| EncoderStream
+    let v = http_wire.field_coding.read_prefixed(input, mut i, end, bits) ?=> |_| EncoderStream
     Ok(v)
 }
 
@@ -333,7 +333,7 @@ pub fn receive_encoder(mut d: Decoder, input: Bytes) -> Result[u64, QpackError] 
 }
 
 pub fn insert_count_increment(n: u64, mut feedback: Bytes) {
-    field_coding.write_prefixed(n, 6, 0, mut feedback)
+    http_wire.field_coding.write_prefixed(n, 6, 0, mut feedback)
 }
 
 type Outstanding {
@@ -411,9 +411,9 @@ fn write_insert(
     mut instructions: Bytes,
 ) {
     if let Some(i) = static_name {
-        field_coding.write_prefixed(i, 6, 0xc0, mut instructions)
+        http_wire.field_coding.write_prefixed(i, 6, 0xc0, mut instructions)
     } else if let Some(i) = dynamic_name {
-        field_coding.write_prefixed(i, 6, 0x80, mut instructions)
+        http_wire.field_coding.write_prefixed(i, 6, 0x80, mut instructions)
     } else {
         write_literal(f.name, 5, 0x40, 0x20, huffman, mut instructions)
     }
@@ -421,19 +421,19 @@ fn write_insert(
 }
 
 fn write_field_prefix(required: u64, base: u64, capacity: u64, mut out: Bytes) {
-    field_coding.write_prefixed(encoded_count(required, capacity), 8, 0, mut out)
+    http_wire.field_coding.write_prefixed(encoded_count(required, capacity), 8, 0, mut out)
     if base < required {
-        field_coding.write_prefixed(required - base - 1, 7, 0x80, mut out)
+        http_wire.field_coding.write_prefixed(required - base - 1, 7, 0x80, mut out)
     } else {
-        field_coding.write_prefixed(base - required, 7, 0, mut out)
+        http_wire.field_coding.write_prefixed(base - required, 7, 0, mut out)
     }
 }
 
 fn write_index(base: u64, index: u64, mut out: Bytes) {
     if index < base {
-        field_coding.write_prefixed(base - index - 1, 6, 0x80, mut out)
+        http_wire.field_coding.write_prefixed(base - index - 1, 6, 0x80, mut out)
     } else {
-        field_coding.write_prefixed(index - base, 4, 0x10, mut out)
+        http_wire.field_coding.write_prefixed(index - base, 4, 0x10, mut out)
     }
 }
 
@@ -521,7 +521,7 @@ pub fn encode(
                     order.min(protected, oldest),
                 ) {
                 if e.table.capacity == 0 {
-                    field_coding.write_prefixed(e.capacity, 5, 0x20, mut instructions)
+                    http_wire.field_coding.write_prefixed(e.capacity, 5, 0x20, mut instructions)
                     e.table.capacity = e.capacity
                 }
                 write_insert(f, name, dynamic_name, true, mut instructions)
@@ -578,7 +578,7 @@ pub fn receive_decoder(mut e: Encoder, input: Bytes) -> Result[u64, QpackError] 
             6u64
         }
         let mut i = at
-        let n = match field_coding.read_prefixed(input, mut i, end, bits) {
+        let n = match http_wire.field_coding.read_prefixed(input, mut i, end, bits) {
             Ok(Some(n)) => n,
             Ok(None) => return Ok(at),
             Error(_) => return Error(DecoderStream),
