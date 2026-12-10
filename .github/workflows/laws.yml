@@ -45,4 +45,4 @@ jobs:
       - run: hirsel test . --frozen --backend cranelift,llvm --rerun --test-timeout 300 -j 2
 
   released-toolchain:
-    uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@cbd15b3df7f60fb5066086db27f07207b7040188
+    uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@e22b60b17c9d9f87b8e65a702a1e545fd1431be2
