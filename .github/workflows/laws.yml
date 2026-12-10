@@ -17,32 +17,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  toolchain:
-    # Use the formatter used for package qualification on the current toolchain.
-    uses: hirsel-lang/registry/.github/workflows/toolchain.yml@c6d04911ed7c6ddfcfea62773e2fc851a268a75f
-
   laws:
-    needs: toolchain
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: hirsel-toolchain
-          path: ${{ runner.temp }}
-      - name: Install the pinned toolchain
-        run: |
-          mkdir "$RUNNER_TEMP/hirsel"
-          tar --zstd -xf "$RUNNER_TEMP/hirsel.tar.zst" -C "$RUNNER_TEMP/hirsel"
-          printf '%s\n' "$RUNNER_TEMP/hirsel" >> "$GITHUB_PATH"
-      - run: hirsel fetch . --locked
-      - run: hirsel fmt --check . hirsel.hcfg
-      - run: hirsel check . --frozen
-      - run: hirsel audit . --frozen
-      - run: hirsel test . --frozen --backend cranelift,llvm --rerun --test-timeout 300 -j 2
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@e22b60b17c9d9f87b8e65a702a1e545fd1431be2
 
   released-toolchain:
     uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@e22b60b17c9d9f87b8e65a702a1e545fd1431be2
