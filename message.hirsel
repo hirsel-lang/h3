@@ -1,3 +1,5 @@
+//! HTTP/3 request and response header message types and validation.
+
 /// The field section of an HTTP request, before any body data.
 pub type Request {
     method: Bytes,

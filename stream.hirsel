@@ -1,3 +1,5 @@
+//! HTTP/3 request and response stream framing and body pull state machine.
+
 pub type Pull = Got(u64) | More | Ended
 
 /// Read one varint onto buf, one byte at a time until its first byte gives its length.

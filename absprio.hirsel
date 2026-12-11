@@ -1,3 +1,5 @@
+//! RFC 9218 extensible HTTP priority scheduler with 8 urgency buckets.
+
 // H2O high/low urgency scheduler: 8 urgency buckets, each split into high (non-incremental,
 // ascending stream id to completion) and low (incremental, round-robin FIFO).
 const NONE: u32 = 0xffffffff

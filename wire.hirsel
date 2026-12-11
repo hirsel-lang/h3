@@ -1,3 +1,5 @@
+//! HTTP/3 (RFC 9114) frame type, error code, and wire encoding constants.
+
 // RFC 9114 §7.2 and §11.2.1.
 pub const FRAME_DATA: u64 = 0x00
 

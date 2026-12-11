@@ -1,3 +1,5 @@
+//! HTTP/3 control stream framing, SETTINGS exchange, and GOAWAY handling.
+
 /// RFC 9114 control-stream events. An extension can inspect unrecognized SETTINGS values.
 pub type Event =
     Settings(wire.Settings)

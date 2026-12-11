@@ -1,3 +1,5 @@
+//! Bounded RFC 9204 QPACK header compression encoder, decoder, and dynamic table.
+
 /// A QPACK field line.
 pub type Field: key {
     name: Bytes,

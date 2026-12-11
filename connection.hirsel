@@ -1,3 +1,5 @@
+//! HTTP/3 (RFC 9114) client and server connection drivers over QUIC.
+
 /// Caller-selected connection limits. QUIC supplies the stream concurrency and byte windows.
 pub type Limits {
     field_section_bytes: u32,
