@@ -1,6 +1,6 @@
 pkg_v1.Package(
     name: "hirsel.ai/h3",
-    version: "1.0.5",
+    version: "1.0.6",
     min_hirsel: "0.5.0",
     description: Some(
         "HTTP/3 request streams, bounded QPACK, and extensible HTTP priorities over QUIC.",
@@ -55,13 +55,8 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/quic",
                 major: 1,
-                root: "sha256:77f8e638e6104a4500e4c2dc023464884ae826d88bee86dfe459ff7c3d192397",
-                locator: Git(
-                    url: "https://github.com/hirsel-lang/quic",
-                    rev: "01446fb4207c422377d00481662633edaca13742",
-                    reference: None,
-                    dir: None,
-                ),
+                root: "sha256:f09e01f44764d370a526c128311e93469e14fe4c183ca5af88ab2ebc83f53084",
+                locator: Registry("https://pkg.hirsel.ai"),
                 authority: [Net, Clock, Random, Secret],
             ),
         ),
