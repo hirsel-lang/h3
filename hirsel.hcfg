@@ -1,7 +1,7 @@
 pkg_v1.Package(
     name: "hirsel.ai/h3",
-    version: "1.0.7",
-    min_hirsel: "0.5.0",
+    version: "1.0.9",
+    min_hirsel: "0.6.0",
     description: Some(
         "HTTP/3 request streams, bounded QPACK, and extensible HTTP priorities over QUIC.",
     ),
@@ -25,13 +25,8 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/http_wire",
                 major: 1,
-                root: "sha256:f6c36cb676d1c0fd43591fc7a29108259e1e6927be3fe3b3fe9a830de43156fe",
-                locator: Git(
-                    url: "https://github.com/hirsel-lang/http_wire",
-                    rev: "57835a20d315cd1ab3105d609d5df64360ec7f08",
-                    reference: None,
-                    dir: None,
-                ),
+                root: "sha256:27b50779c8c29356e181ad30a68db6dc2cf6327689dccc3c1a4ce9db5ef57e27",
+                locator: Store,
                 authority: [],
             ),
         ),
@@ -40,13 +35,8 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/bitpack",
                 major: 1,
-                root: "sha256:7769b6fbfc53a268f4d10aae89e7ba9e9e9b755396f04efecba3a11bf44be662",
-                locator: Git(
-                    url: "https://github.com/hirsel-lang/bitpack",
-                    rev: "82bd41f6ba36ab00f6061e5ea61afc8c9b6e8b13",
-                    reference: None,
-                    dir: None,
-                ),
+                root: "sha256:3892b8b313ed76b5baf34c376a9041c0958f5a094ad3b36b5fb267cd47a324a2",
+                locator: Store,
                 authority: [],
             ),
         ),
@@ -55,8 +45,8 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/quic",
                 major: 1,
-                root: "sha256:459d7dd7f011c421de0331099946d84aeaf492ba6c5a98c4ed76852c5e4b7427",
-                locator: Registry("https://pkg.hirsel.ai"),
+                root: "sha256:652945be6863f7330ba1cded0339c8dbfe52215dcd2c4f8096a4a117bb4d4667",
+                locator: Store,
                 authority: [Net, Clock, Random, Secret],
             ),
         ),
