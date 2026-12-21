@@ -27,3 +27,5 @@ jobs:
 
   released-toolchain:
     uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@605cb9eaa0bc31eec0e810d87d05810ca3bb9233
+    with:
+      package-allow: '{".": "Net,Clock,Random,Secret"}'
