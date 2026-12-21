@@ -8,6 +8,13 @@ mkdir "$scratch/h3" "$scratch/bench"
 cp "$package_dir/hirsel.hdata" "$package_dir/"*.hirsel "$scratch/h3/"
 cp "$package_dir/bench/"*.hirsel "$package_dir/bench/hirsel.hdata" "$scratch/bench/"
 printf '%s\n' 'pkg_v1.Workspace(members: ["h3", "bench"])' > "$scratch/hirsel.hdata"
-cd "$scratch/bench"
-"$hirsel" lock .
-"$hirsel" run . --release --grant Stdout
+if [ -n "${PACKAGE_STORE:-}" ]; then
+    ln -s "$PACKAGE_STORE" "$scratch/packages"
+    set -- --package-store packages
+else
+    set --
+fi
+cd "$scratch"
+"$hirsel" lock . "$@"
+"$hirsel" build bench --frozen "$@" --release --grant Stdout -o h3-bench
+./h3-bench

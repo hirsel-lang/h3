@@ -3,9 +3,7 @@ fn field(name: Bytes, value: Bytes) -> h3.qpack.Field {
 }
 
 fn fields(n: u64) -> List[h3.qpack.Field] {
-    let mut path = string.from("/static/module-")
-    string.push_u64(mut path, n)
-    string.push(mut path, ".mjs")
+    let path = "/static/module-\(n).mjs"
     let mut out: List[h3.qpack.Field] = list.with_capacity(15)
     list.push(mut out, field(b":method", b"GET"))
     list.push(mut out, field(b":scheme", b"https"))
@@ -70,16 +68,10 @@ fn upstream_bytes(cap: u64) -> (u64, u64) {
 pub fn main(out: Stdout) -> Result[(), Exit] waits {
     for cap in [0u64, 4096u64] {
         let (headers, instructions) = upstream_bytes(cap)
-        let mut row = string.from("capacity ")
-        string.push_u64(mut row, cap)
-        string.push(mut row, " HEADERS bytes ")
-        string.push_u64(mut row, headers)
-        string.push(mut row, " encoder bytes ")
-        string.push_u64(mut row, instructions)
-        string.push(mut row, " total ")
-        string.push_u64(mut row, headers + instructions)
-        string.push(mut row, "\n")
-        result.unwrap(stdout.write(out, row))
+        result
+            .unwrap(stdout.write(
+            out, "capacity \(cap) HEADERS bytes \(headers) encoder bytes \(instructions) total \(headers + instructions)\n",
+        ))
     }
     Ok(())
 }

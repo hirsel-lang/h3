@@ -33,5 +33,5 @@ blocked streams by default. Set `qpack_max_table_capacity` and
 encoder honors the peer's SETTINGS and defaults to a 4,096-byte local
 capacity limit and 128 unacknowledged dynamic sections.
 
-Run the package laws with `hirsel test . --locked`. The
+Run the package laws with `hirsel test . --all --locked`. The
 [header-byte benchmark](bench/README.md) runs separately.
