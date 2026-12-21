@@ -20,7 +20,6 @@ jobs:
   laws:
     uses: hirsel-lang/.github/.github/workflows/package-laws.yml@854e8e4ad0c50c3637567632d96903003c388132
     with:
-      package-store: vendor
       required: |
         hirsel.ai/h3@1/laws/qpack_errors_close_http3_with_the_rfc_codes
         hirsel.ai/h3@1/laws/absprio_scheduler_and_parser_match_rfc_9218
