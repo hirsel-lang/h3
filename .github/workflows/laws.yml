@@ -18,7 +18,13 @@ concurrency:
 
 jobs:
   laws:
-    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@bc18c7becac5a04de9eb28b0ba5f44f36de7d43b
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@11b0538f2a0a177f1e6dff9fa81c74cca3e28200
+    with:
+      package-store: vendor
+      required: |
+        hirsel.ai/h3@1/laws/qpack_errors_close_http3_with_the_rfc_codes
+        hirsel.ai/h3@1/laws/absprio_scheduler_and_parser_match_rfc_9218
+      floors: '{".": 23}'
 
   released-toolchain:
     uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@4c1aaa178ef5ca2d752575631d38dc0d44d7dcda

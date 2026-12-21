@@ -1,6 +1,6 @@
-const CLIENT: Addr = std.net.localhost(24201)
+const CLIENT: Addr = Addr(ip: std.net.LOCALHOST_V4, port: 24201)
 
-const SERVER: Addr = std.net.localhost(24202)
+const SERVER: Addr = Addr(ip: std.net.LOCALHOST_V4, port: 24202)
 
 fn config() -> quic.EndpointConfig {
     quic.EndpointConfig(
