@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   laws:
-    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@531e32a566fcea47c5e1476d6097e4b40a23de1a
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@de81aaf202f6e4f8bf4fd2fd3b3295b92bf8b273
     with:
       required: |
         hirsel.ai/h3@1/laws/absprio_scheduler_and_parser_match_rfc_9218
@@ -48,6 +48,6 @@ jobs:
       floors: '{".": 24}'
 
   released-toolchain:
-    uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@531e32a566fcea47c5e1476d6097e4b40a23de1a
+    uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@de81aaf202f6e4f8bf4fd2fd3b3295b92bf8b273
     with:
       package-allow: '{".": "Net,Clock,Random,Secret"}'
