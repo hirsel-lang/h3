@@ -23,6 +23,7 @@ jobs:
       required: |
         hirsel.ai/h3@1/laws/absprio_scheduler_and_parser_match_rfc_9218
         hirsel.ai/h3@1/laws/blocked_sections_remain_observable_and_can_be_reset
+        hirsel.ai/h3@1/laws/body_above_the_queue_limit_finishes_beside_steady_responses
         hirsel.ai/h3@1/laws/decoder_stays_within_advertised_bounds
         hirsel.ai/h3@1/laws/dynamic_qpack_halves_168_module_header_bytes
         hirsel.ai/h3@1/laws/early_answer_keeps_the_response_and_frees_the_stream
@@ -42,12 +43,13 @@ jobs:
         hirsel.ai/h3@1/laws/request_authority_is_validated_before_dispatch
         hirsel.ai/h3@1/laws/requests_an_http1_hop_would_read_differently_are_refused
         hirsel.ai/h3@1/laws/reset_exchange_frees_prefix_capacity_and_allows_drain
+        hirsel.ai/h3@1/laws/responses_resume_after_the_peers_connection_credit_runs_out
         hirsel.ai/h3@1/laws/rfc_9204_appendix_b
         hirsel.ai/h3@1/laws/seeded_peer_never_exceeds_qpack_bounds
         hirsel.ai/h3@1/laws/simultaneous_large_uploads_all_finish_under_tight_windows
         hirsel.ai/h3@1/laws/static_lookup_matches_linear_scan
         hirsel.ai/h3@1/laws/zero_insert_count_cannot_have_negative_base
-      floors: '{".": 26}'
+      floors: '{".": 28}'
 
   released-toolchain:
     uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@cb2721d8d03a49262cef300103c831ff777bc34f

@@ -85,6 +85,10 @@ fn peers_with_streams(streams: u64) -> (Side, Side) {
     let mut tuning = transport()
     tuning.max_streams_bidi = streams
     tuning.initial_max_data = order.max(tuning.initial_max_data, streams * 2048)
+    peers_with_transport(take tuning)
+}
+
+fn peers_with_transport(take tuning: quic.TransportConfig) -> (Side, Side) {
     let profile = quic.ListenerProfile(identity: Some(identity()), transport: clone(tuning))
     let mut profiles: List[quic.ListenerProfile] = list.with_capacity(1)
     list.push(mut profiles, take profile)
@@ -1277,6 +1281,15 @@ fn pump_lossy(
     n
 }
 
+/// Run the QUIC timers that are due, as quic.drive does.
+fn tick(mut side: Side, now: u64) {
+    let mut input: List[quic.Event] = list.new()
+    quic.timeout(mut side.q, mut input, now)
+    if let Some(mut conn) = side.h {
+        result.unwrap(h3.receive(mut conn, mut side.q, input, mut side.events))
+    }
+}
+
 fn run_simultaneous_uploads(uploads: u64, size: u64, chunk_size: u64, gets: u64, drop_every: u64) {
     let (c0, s0) = peers_with_streams(uploads + gets)
     let mut client = take c0
@@ -1331,7 +1344,13 @@ fn run_simultaneous_uploads(uploads: u64, size: u64, chunk_size: u64, gets: u64,
                 "stalled: u=\(done_uploads)/\(uploads) g=\(done_gets)/\(gets) sent=\(sent_sum) sum=\(sum) sr0=\(sr0) srLast=\(sr15)",
             )
         }
-        now += if drop_every > 0 { 20000000 } else { 1000000 }
+        now += if drop_every > 0 {
+            20000000
+        } else {
+            1000000
+        }
+        tick(mut client, now)
+        tick(mut server, now)
         let _ = pump_lossy(mut client, mut server, CLIENT, now, mut seq, drop_every)
         let _ = pump(mut server, mut client, SERVER, now)
         // Feed next upload chunk whenever h3 has handed the previous frame to QUIC.
@@ -1341,7 +1360,9 @@ fn run_simultaneous_uploads(uploads: u64, size: u64, chunk_size: u64, gets: u64,
                     let next_len = order.min(chunk_size, size - sent_c[i])
                     let body = upload_chunk(i, sent_c[i], next_len)
                     let fin = sent_c[i] + next_len == size
-                    if let Ok(()) = h3.send_data(
+                    if let Ok(
+                        (),
+                    ) = h3.send_data(
                         mut conn,
                         mut client.q,
                         upload_ids[i],
@@ -1434,7 +1455,13 @@ fn run_simultaneous_uploads(uploads: u64, size: u64, chunk_size: u64, gets: u64,
     if gets > 0 {
         assert(gets_finished_early)
     }
-    settle(mut client, mut server, now + 20000000)
+    // The last acknowledgement can be a dropped datagram.
+    for _ in 0u64 .. 20 {
+        now += 100000000
+        tick(mut client, now)
+        tick(mut server, now)
+        settle(mut client, mut server, now)
+    }
     assert(drained(client) && drained(server))
 }
 
@@ -1448,5 +1475,157 @@ fn simultaneous_large_uploads_all_finish_under_tight_windows() -> Result[(), ()]
     run_simultaneous_uploads(16, 262144, 16384, 4, 0)
     // 4 x 128 KiB = 512 KiB single-shot uploads with 5% datagram loss.
     run_simultaneous_uploads(4, 131072, 131072, 0, 20)
+    Ok(())
+}
+
+/// The peer grants 16 KiB for the whole connection, far less than each stream's window or
+/// the local send memory. QUIC queues responses past that credit until its queue is full.
+fn peers_short_of_credit() -> (Side, Side) {
+    let mut tuning = transport()
+    tuning.max_streams_bidi = 8
+    tuning.initial_max_data = 16384
+    tuning.initial_max_stream_data = 1048576
+    tuning.send_bytes = 524288
+    let (c0, s0) = peers_with_transport(take tuning)
+    let mut client = take c0
+    let mut server = take s0
+    settle(mut client, mut server, 1)
+    connected(mut client, true)
+    connected(mut server, false)
+    settle(mut client, mut server, 1000000)
+    (take client, take server)
+}
+
+/// Read what has arrived of the body on `id` and check it. Returns its new length.
+fn read_checked(mut client: Side, id: quic.StreamId, index: u64, at: u64) -> u64 {
+    let mut chunk: Bytes = list.with_capacity(16384)
+    let n = read_body(mut client, id, mut chunk)
+    assert(chunk == upload_chunk(index, at, n))
+    at + n
+}
+
+/// bug: A response cut short by a queue full of bytes the peer has no connection credit for is
+/// lost or never resumed, although send_room still reports free memory.
+/// oracle: RFC 9000 section 4.1. The client receives no more than its connection window until it
+/// reads, then every byte of every response in order.
+@test
+fn responses_resume_after_the_peers_connection_credit_runs_out() -> Result[(), ()] {
+    let (c0, s0) = peers_short_of_credit()
+    let mut client = take c0
+    let mut server = take s0
+    let size = 120000u64
+    let mut ids: List[quic.StreamId] = list.new()
+    for _ in 0u64 .. 6 {
+        list.push(mut ids, client_get(mut client))
+    }
+    settle(mut client, mut server, 2000000)
+    for i in 0u64 .. 6 {
+        let mut value: Bytes = list.with_capacity(3000)
+        list.fill(mut value, 3000, b'~')
+        answer(mut server, ids[i], 200, list_f1(f(b"x-padding", value)), false)
+        let body = upload_chunk(i, 0, size)
+        send_body(mut server, ids[i], quic.payload_whole(shared.new(take body)), true)
+        release_slot(mut server, ids[i])
+    }
+    settle(mut client, mut server, 3000000)
+    let c = option.unwrap(client.handle)
+    let s = option.unwrap(server.handle)
+    let mut arrived = 0u64
+    let mut held = 0u64
+    for id in ids {
+        arrived += quic.received(client.q, c, id)
+        held += quic.stream_held(server.q, s, id)
+    }
+    assert(arrived <= 16384)
+    assert(held < 6 * size && quic.send_room(server.q, s) > size)
+    assert(!drained(server))
+    let mut got: List[u64] = list.filled(6, 0)
+    let mut now = 4000000u64
+    let mut done = 0u64
+    for _ in 0u64 .. 2000 {
+        done = 0
+        for i in 0u64 .. 6 {
+            if got[i] < size {
+                got[i] = read_checked(mut client, ids[i], i, got[i])
+            } else {
+                done += 1
+            }
+        }
+        if done == 6 {
+            break
+        }
+        now += 1000000
+        settle(mut client, mut server, now)
+    }
+    assert(done == 6)
+    settle(mut client, mut server, now + 1000000)
+    assert(drained(server))
+    Ok(())
+}
+
+/// bug: A shared body larger than QUIC's queue but smaller than send_bytes waits for an empty
+/// queue, which other responses never leave.
+/// oracle: RFC 9218 section 10. Seven incremental responses share the connection equally, so a
+/// body of 400,000 bytes arrives before the other six have moved ten times as much between them.
+@test
+fn body_above_the_queue_limit_finishes_beside_steady_responses() -> Result[(), ()] {
+    let (c0, s0) = peers_short_of_credit()
+    let mut client = take c0
+    let mut server = take s0
+    let large = 400000u64
+    let piece = 16384u64
+    let mut ids: List[quic.StreamId] = list.new()
+    for _ in 0u64 .. 7 {
+        let mut fields = get()
+        list.push(mut fields, f(b"priority", b"i"))
+        list.push(mut ids, client_request(mut client, fields, true))
+    }
+    settle(mut client, mut server, 2000000)
+    for id in ids {
+        answer(mut server, id, 200, list.new(), false)
+    }
+    let mut sent: List[u64] = list.filled(7, 0)
+    let mut got: List[u64] = list.filled(7, 0)
+    let mut now = 3000000u64
+    let mut others = 0u64
+    while got[6] < large && others < 10 * large {
+        if let Some(mut conn) = server.h {
+            for i in 0u64 .. 6 {
+                let mut more = true
+                while more {
+                    let body = upload_chunk(i, sent[i], piece)
+                    more = false
+                    if let Ok(
+                        (),
+                    ) = h3.send_data(
+                        mut conn,
+                        mut server.q,
+                        ids[i],
+                        quic.payload_whole(shared.new(take body)),
+                        false,
+                    ) {
+                        sent[i] += piece
+                        more = true
+                    }
+                }
+            }
+        }
+        if sent[6] == 0 {
+            let body = upload_chunk(6, 0, large)
+            send_body(mut server, ids[6], quic.payload_whole(shared.new(take body)), true)
+            sent[6] = large
+        }
+        let _ = pump(mut server, mut client, SERVER, now)
+        for i in 0u64 .. 7 {
+            let before = got[i]
+            got[i] = read_checked(mut client, ids[i], i, before)
+            if i < 6 {
+                others += got[i] - before
+            }
+        }
+        let _ = pump(mut client, mut server, CLIENT, now)
+        now += 1000000
+    }
+    assert(got[6] == large)
     Ok(())
 }

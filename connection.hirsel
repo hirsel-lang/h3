@@ -53,7 +53,7 @@ type BodyWrite {
     at: u64,
     body: quic.PayloadSlice,
     fin: bool,
-    copy_fallback: bool
+    copies: bool
 }
 
 type Exchange {
@@ -103,7 +103,7 @@ pub opaque type Connection {
     exchanges: List[Exchange],
     prefixes: List[Prefix],
     queued: u64,
-    oversized_floor: u64,
+    shared_limit: u64,
     next_peer_request: u64,
     updates: List[(u64, http_wire.priority.Priority)]
 }
@@ -216,7 +216,7 @@ pub fn start(
         exchanges: list.new(),
         prefixes: list.new(),
         queued: 0,
-        oversized_floor: 0,
+        shared_limit: shared_limit(quic.send_room(e, handle)),
         next_peer_request: 0,
         updates: list.new(),
     )
@@ -544,23 +544,27 @@ pub fn respond(
     Ok(())
 }
 
-fn body_write(take body: quic.PayloadSlice, fin: bool, copy_fallback: bool) -> BodyWrite noalloc {
-    let (head, head_len) = wire.data_head(quic.payload_len(body))
-    BodyWrite(
-        head: head,
-        head_len: head_len,
-        at: 0,
-        body: take body,
-        fin: fin,
-        copy_fallback: copy_fallback,
-    )
+/// QUIC queues at least four driver batches, 64 packets of 1,280 bytes each, when send memory
+/// allows, and keeps up to a 64th of that for new streams. A shared body cannot be split, so a
+/// larger one may wait for an empty queue, which a busy connection never has.
+fn shared_limit(send_memory: u64) -> u64 noalloc {
+    let queue = order.min(send_memory, 4 * 64 * 1280)
+    queue - queue / 64
 }
 
+fn body_write(take body: quic.PayloadSlice, fin: bool) -> BodyWrite noalloc {
+    let (head, head_len) = wire.data_head(quic.payload_len(body))
+    BodyWrite(head: head, head_len: head_len, at: 0, body: take body, fin: fin, copies: false)
+}
+
+/// True when handed to QUIC in full. A body that found no room and is larger than `limit`
+/// is copied from then on.
 fn write_body(
     mut w: BodyWrite,
     mut e: quic.Endpoint,
     c: quic.ConnectionHandle,
     id: quic.StreamId,
+    limit: u64,
 ) -> Result[bool, quic.QuicError] {
     if w.at < w.head_len {
         let n = quic.write(mut e, c, id, bytebuf.view_inline(w.head, w.at, w.head_len), false)?
@@ -570,11 +574,14 @@ fn write_body(
         }
     }
     let len = quic.payload_len(w.body)
-    let n = if w.copy_fallback {
-        quic.write(mut e, c, id, quic.payload_bytes(w.body), w.fin)?
-    } else {
+    let mut n = 0u64
+    if !w.copies {
         let body = quic.payload_share(w.body)
-        quic.write_shared_prefix(mut e, c, id, take body, w.fin)?
+        n = quic.write_shared_prefix(mut e, c, id, take body, w.fin)?
+        w.copies = n == 0 && len > 0 && quic.payload_retained_bytes(w.body) > limit
+    }
+    if w.copies {
+        n = quic.write(mut e, c, id, quic.payload_bytes(w.body), w.fin)?
     }
     if n == len {
         return Ok(true)
@@ -586,29 +593,6 @@ fn write_body(
     Ok(false)
 }
 
-fn write_body_copy_probe(
-    mut w: BodyWrite,
-    mut e: quic.Endpoint,
-    c: quic.ConnectionHandle,
-    id: quic.StreamId,
-) -> Result[(bool, bool), quic.QuicError] {
-    if w.at < w.head_len {
-        return Ok((false, false))
-    }
-    let len = quic.payload_len(w.body)
-    let n = quic.write(mut e, c, id, quic.payload_bytes(w.body), w.fin)?
-    if n == 0 && len > 0 {
-        return Ok((false, false))
-    }
-    w.copy_fallback = true
-    if n == len {
-        return Ok((true, true))
-    }
-    let rest = quic.payload_share(w.body)
-    w.body = option.unwrap(quic.payload_trim_front(take rest, n))
-    Ok((false, true))
-}
-
 fn flush_body(mut h: Connection, mut e: quic.Endpoint, k: u64) -> Result[(), Error] {
     let id = h.exchanges[k].id
     if has_prefix(h, id) {
@@ -616,54 +600,11 @@ fn flush_body(mut h: Connection, mut e: quic.Endpoint, k: u64) -> Result[(), Err
     }
     let mut clear = false
     if let Some(mut pending) = h.exchanges[k].body_writer {
-        clear = write_body(mut pending, mut e, h.handle, id) ?=> |err| Transport(err)
+        clear = write_body(mut pending, mut e, h.handle, id, h.shared_limit)
+            ?=> |err| Transport(err)
     }
     if clear {
         h.exchanges[k].body_writer = None
-    }
-    Ok(())
-}
-
-/// When QUIC's send buffer is completely idle, a pending shared body whose backing exceeds
-/// QUIC's send_bytes can never be granted a shared turn. Probe once via copy so oversized
-/// single-shot uploads stream through quic.write instead of deadlocking, while preserving
-/// zero-copy for every payload that fits in send_bytes.
-fn recover_oversized_bodies(mut h: Connection, mut e: quic.Endpoint) -> Result[(), Error] {
-    for k in 0u64 .. list.len(h.exchanges) {
-        let id = h.exchanges[k].id
-        if has_prefix(h, id) {
-            continue
-        }
-        let mut clear = false
-        let mut discovered = 0u64
-        if let Some(mut pending) = h.exchanges[k].body_writer {
-            if pending.copy_fallback {
-                continue
-            }
-            let retained = quic.payload_retained_bytes(pending.body)
-            if h.oversized_floor > 0 && retained >= h.oversized_floor {
-                pending.copy_fallback = true
-                clear = write_body(mut pending, mut e, h.handle, id) ?=> |err| Transport(err)
-            } else if !quic.unacknowledged(e, h.handle) {
-                let (copy_done, progressed) = write_body_copy_probe(
-                    mut pending,
-                    mut e,
-                    h.handle,
-                    id,
-                )
-                    ?=> |err| Transport(err)
-                if progressed {
-                    discovered = retained
-                }
-                clear = copy_done
-            }
-        }
-        if discovered > 0 && (h.oversized_floor == 0 || discovered < h.oversized_floor) {
-            h.oversized_floor = discovered
-        }
-        if clear {
-            h.exchanges[k].body_writer = None
-        }
     }
     Ok(())
 }
@@ -689,9 +630,7 @@ pub fn send_data(
     if quic.payload_len(body) > wire.MAX_VARINT {
         return Error(Capacity)
     }
-    let copy_fallback = h.oversized_floor > 0
-        && quic.payload_retained_bytes(body) >= h.oversized_floor
-    h.exchanges[k].body_writer = Some(body_write(take body, fin, copy_fallback))
+    h.exchanges[k].body_writer = Some(body_write(take body, fin))
     h.exchanges[k].sent_fin = fin
     flush_body(mut h, mut e, k)
 }
@@ -1284,9 +1223,6 @@ fn receives(
             },
             _ => (),
         }
-    }
-    if !quic.unacknowledged(e, c) {
-        recover_oversized_bodies(mut h, mut e) ?=> |_| wire.H3_INTERNAL_ERROR
     }
     Ok(())
 }
