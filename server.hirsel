@@ -617,8 +617,10 @@ fn run_member[X: cross, S](take launch: Launch[X, S]) -> Outcome waits {
                 return Lost
             }
             for i in 0u64 .. list.len(sessions.live) {
-                if let Error(_) = begin_shutdown(mut sessions.live[i].h, mut e) {
-                    return Lost
+                // drive can retire the handle before dispatch delivers its pending Closed.
+                match begin_shutdown(mut sessions.live[i].h, mut e) {
+                    Ok(()) | Error(Transport(UnknownConnection)) => (),
+                    Error(_) => return Lost,
                 }
             }
         }

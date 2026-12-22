@@ -53,7 +53,7 @@ fn make_member(take seed: Seed, index: u64) -> Option[(h3.Options, Local)] waits
 
 fn answer_request(
     mut state: Local,
-    _c: quic.ConnectionHandle,
+    c: quic.ConnectionHandle,
     mut h: h3.Connection,
     mut e: quic.Endpoint,
     event: h3.Event,
@@ -66,6 +66,10 @@ fn answer_request(
             }
             if state.lose {
                 fail("handler terminated")
+            }
+            if r.path == Some(b"/close") {
+                quic.close(mut e, c, wire.H3_NO_ERROR, b"")
+                return Ok(())
             }
             if r.path == Some(b"/wait") {
                 h3.respond(mut h, mut e, id, 103, list.new(), false)?
@@ -439,6 +443,44 @@ fn server_keeps_the_owner_when_full(
     result.unwrap(channel.send(stop, Never))
     finish_peer(mut first, 4)
     finish_peer(mut second, 4)
+    result.unwrap(result.unwrap(task.join(take server)))
+    rebind(n, tasks, clock, address)
+    Ok(())
+}
+
+@test
+fn server_drains_after_quic_retires_a_handle(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+) -> Result[(), ()] waits {
+    let Running(
+        address,
+        ready: take ready,
+        stop: take stop,
+        server: take server,
+    ) = launch(discard(), n, clock, tasks, random, group_limits(2), Normal, None)
+    result.unwrap(channel.receive(ready))
+    let mut live = online(n, clock, address, 0)
+    let id = client_get(mut live.side)
+    response(mut live, id, 200)
+    let mut gone = online(n, clock, address, 1)
+    let mut fields = get()
+    fields[3] = f(b":path", b"/close")
+    let _ = client_request(mut gone.side, fields, false)
+    let mut closed = false
+    while !closed {
+        turn(mut gone)
+        for event in gone.side.raw {
+            if let Closed(_, Application(code: code)) = event {
+                assert(code == wire.H3_NO_ERROR)
+                closed = true
+            }
+        }
+    }
+    result.unwrap(channel.send(stop, Never))
+    finish_peer(mut live, 4)
     result.unwrap(result.unwrap(task.join(take server)))
     rebind(n, tasks, clock, address)
     Ok(())

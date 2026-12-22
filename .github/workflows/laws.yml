@@ -47,6 +47,7 @@ jobs:
         hirsel.ai/h3@1/laws/rfc_9204_appendix_b
         hirsel.ai/h3@1/laws/seeded_peer_never_exceeds_qpack_bounds
         hirsel.ai/h3@1/laws/server_deadlines_reclaim_stalled_exchanges
+        hirsel.ai/h3@1/laws/server_drains_after_quic_retires_a_handle
         hirsel.ai/h3@1/laws/server_drains_an_accepted_request_after_both_goaways
         hirsel.ai/h3@1/laws/server_handler_failure_reports_only_kind_site_and_budget
         hirsel.ai/h3@1/laws/server_keeps_the_owner_when_full
@@ -57,7 +58,7 @@ jobs:
         hirsel.ai/h3@1/laws/server_waits_for_last_factory
         hirsel.ai/h3@1/laws/static_lookup_matches_linear_scan
         hirsel.ai/h3@1/laws/zero_insert_count_cannot_have_negative_base
-      floors: '{". --grant Tasks --grant Cores=2 --grant Random --grant Clock --grant Net": 34}'
+      floors: '{". --grant Tasks --grant Cores=2 --grant Random --grant Clock --grant Net": 35}'
 
   released-toolchain:
     uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@cb2721d8d03a49262cef300103c831ff777bc34f
