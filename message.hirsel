@@ -18,29 +18,25 @@ pub type Response {
 
 pub type MessageError = Malformed | UnsupportedConnect
 
-fn name_byte(b: u8) -> bool noalloc {
-    std.http1.token(b) && (b < b'A' || b > b'Z')
-}
-
-fn valid_name(name: Bytes, start: u64) -> bool noalloc {
-    if list.len(name) <= start {
-        return false
-    }
-    for i in start .. list.len(name) {
-        if !name_byte(name[i]) {
+fn lowercase(name: Bytes) -> bool noalloc {
+    for b in name {
+        if b >= b'A' && b <= b'Z' {
             return false
         }
     }
     true
 }
 
-fn valid_value(value: Bytes) -> bool noalloc {
-    for b in value {
-        if !std.http_connection_fields.field_value(b) {
-            return false
-        }
+/// RFC 9114 §4.2 and §10.3.
+fn connection_specific(name: Bytes, value: Bytes) -> bool noalloc {
+    match list.len(name) {
+        2 => name == string.as_bytes("te") && value != string.as_bytes("trailers"),
+        7 => name == string.as_bytes("upgrade"),
+        10 => name == string.as_bytes("connection") || name == string.as_bytes("keep-alive"),
+        16 => name == string.as_bytes("proxy-connection"),
+        17 => name == string.as_bytes("transfer-encoding"),
+        _ => false,
     }
-    true
 }
 
 /// RFC 9114 §4.2 and §4.3 checks shared by both roles and trailers.
@@ -48,32 +44,41 @@ fn field_prefix(fields: List[qpack.Field]) -> Result[u64, MessageError] noalloc 
     let mut pseudo = 0u64
     for i in 0u64 .. list.len(fields) {
         let f = fields[i]
-        if list.len(f.name) == 0 || !valid_value(f.value) {
+        if list.len(f.name) == 0 || !lowercase(f.name) {
             return Error(Malformed)
         }
         if f.name[0] == b':' {
-            if i != pseudo || !valid_name(f.name, 1) {
+            if i != pseudo
+                || !std.http1.valid_field(list.slice(f.name, 1, list.len(f.name)), f.value) {
                 return Error(Malformed)
             }
             pseudo += 1
-        } else if !valid_name(f.name, 0)
-            || f.name == string.as_bytes("connection")
-            || f.name == string.as_bytes("proxy-connection")
-            || f.name == string.as_bytes("keep-alive")
-            || f.name == string.as_bytes("transfer-encoding")
-            || f.name == string.as_bytes("upgrade")
-            || (f.name == string.as_bytes("te") && f.value != string.as_bytes("trailers")) {
+        } else if !std.http1.valid_field(f.name, f.value) || connection_specific(f.name, f.value) {
             return Error(Malformed)
         }
     }
     Ok(pseudo)
 }
 
-fn set_once(mut slot: Option[Bytes], value: Bytes) -> Result[(), MessageError] {
-    if slot != None || list.len(value) == 0 {
+/// Where a request's pseudo-header fields are. count is the index of the first regular field.
+pkg type RequestHead {
+    count: u64,
+    method: u64,
+    scheme: Option[u64],
+    authority: Option[u64],
+    path: Option[u64],
+    protocol: Option[u64]
+}
+
+fn set_once(
+    mut slot: Option[u64],
+    fields: List[qpack.Field],
+    i: u64,
+) -> Result[(), MessageError] noalloc {
+    if slot != None || list.len(fields[i].value) == 0 {
         return Error(Malformed)
     }
-    slot = Some(clone(value))
+    slot = Some(i)
     Ok(())
 }
 
@@ -115,17 +120,20 @@ fn http_scheme(scheme: Bytes) -> bool {
 
 /// RFC 9114 §4.3.1.
 fn validate_target(
-    method: Bytes,
-    scheme: Option[Bytes],
-    path: Option[Bytes],
+    fields: List[qpack.Field],
+    method: u64,
+    scheme: Option[u64],
+    path: Option[u64],
 ) -> Result[(), MessageError] {
     if let Some(s) = scheme {
-        if !valid_scheme(s) {
+        if !valid_scheme(fields[s].value) {
             return Error(Malformed)
         }
         if let Some(p) = path {
-            let asterisk = p == b"*" && method == b"OPTIONS"
-            if !unbroken(p) || (http_scheme(s) && p[0] != b'/' && !asterisk) {
+            let target = fields[p].value
+            let asterisk = target == b"*" && fields[method].value == b"OPTIONS"
+            if !unbroken(target)
+                || (http_scheme(fields[s].value) && target[0] != b'/' && !asterisk) {
                 return Error(Malformed)
             }
         }
@@ -136,23 +144,24 @@ fn validate_target(
 fn validate_authority(
     fields: List[qpack.Field],
     start: u64,
-    scheme: Option[Bytes],
-    authority: Option[Bytes],
+    scheme: Option[u64],
+    authority: Option[u64],
 ) -> Result[(), MessageError] {
     let http = match scheme {
-        Some(s) => http_scheme(s),
+        Some(s) => http_scheme(fields[s].value),
         None => false,
     }
     let mut host: Option[u64] = None
     for i in start .. list.len(fields) {
-        if fields[i].name == b"host" {
+        if fields[i].name == string.as_bytes("host") {
             if host != None || !std.http_connection_fields.valid_authority(fields[i].value) {
                 return Error(Malformed)
             }
             host = Some(i)
         }
     }
-    if let Some(a) = authority {
+    if let Some(at) = authority {
+        let a = fields[at].value
         if !unbroken(a)
             || ((http || scheme == None) && !std.http_connection_fields.valid_authority(a)) {
             return Error(Malformed)
@@ -168,37 +177,38 @@ fn validate_authority(
     Ok(())
 }
 
-pub fn request(fields: List[qpack.Field]) -> Result[Request, MessageError] {
-    let pseudo = field_prefix(fields)?
-    let mut method: Option[Bytes] = None
-    let mut scheme: Option[Bytes] = None
-    let mut authority: Option[Bytes] = None
-    let mut path: Option[Bytes] = None
-    let mut protocol: Option[Bytes] = None
-    for i in 0u64 .. pseudo {
+/// Validate a request's field section without copying any of it.
+pkg fn request_head(fields: List[qpack.Field]) -> Result[RequestHead, MessageError] {
+    let count = field_prefix(fields)?
+    let mut method: Option[u64] = None
+    let mut scheme: Option[u64] = None
+    let mut authority: Option[u64] = None
+    let mut path: Option[u64] = None
+    let mut protocol: Option[u64] = None
+    for i in 0u64 .. count {
         let f = fields[i]
         if f.name == string.as_bytes(":method") {
-            set_once(mut method, f.value)?
+            set_once(mut method, fields, i)?
         } else if f.name == string.as_bytes(":scheme") {
-            set_once(mut scheme, f.value)?
+            set_once(mut scheme, fields, i)?
         } else if f.name == string.as_bytes(":authority") {
-            set_once(mut authority, f.value)?
+            set_once(mut authority, fields, i)?
         } else if f.name == string.as_bytes(":path") {
-            set_once(mut path, f.value)?
+            set_once(mut path, fields, i)?
         } else if f.name == string.as_bytes(":protocol") {
-            set_once(mut protocol, f.value)?
+            set_once(mut protocol, fields, i)?
         } else {
             return Error(Malformed)
         }
     }
-    let Some(take m) = method else {
+    let Some(m) = method else {
         return Error(Malformed)
     }
-    if !valid_method(m) {
+    if !valid_method(fields[m].value) {
         return Error(Malformed)
     }
-    validate_target(m, scheme, path)?
-    if m == string.as_bytes("CONNECT") {
+    validate_target(fields, m, scheme, path)?
+    if fields[m].value == string.as_bytes("CONNECT") {
         if authority == None {
             return Error(Malformed)
         }
@@ -206,7 +216,8 @@ pub fn request(fields: List[qpack.Field]) -> Result[Request, MessageError] {
             if scheme == None || path == None {
                 return Error(Malformed)
             }
-            if p != string.as_bytes("webtransport") && p != string.as_bytes("webtransport-h3") {
+            if fields[p].value != string.as_bytes("webtransport")
+                && fields[p].value != string.as_bytes("webtransport-h3") {
                 return Error(UnsupportedConnect)
             }
         } else if path != None || scheme != None {
@@ -215,18 +226,62 @@ pub fn request(fields: List[qpack.Field]) -> Result[Request, MessageError] {
     } else if protocol != None || scheme == None || path == None {
         return Error(Malformed)
     }
-    validate_authority(fields, pseudo, scheme, authority)?
+    validate_authority(fields, count, scheme, authority)?
+    Ok(RequestHead(
+        count: count,
+        method: m,
+        scheme: scheme,
+        authority: authority,
+        path: path,
+        protocol: protocol,
+    ))
+}
+
+fn drop_pseudo(mut fields: List[qpack.Field], count: u64) noalloc {
+    let rest = list.len(fields) - count
+    for i in 0u64 .. rest {
+        list.swap(mut fields, i, i + count)
+    }
+    list.truncate(mut fields, rest)
+}
+
+fn take_value(mut fields: List[qpack.Field], at: Option[u64]) -> Option[Bytes] noalloc {
+    match at {
+        Some(i) => Some(replace(mut fields[i].value, list.new())),
+        None => None,
+    }
+}
+
+pub fn request(fields: List[qpack.Field]) -> Result[Request, MessageError] {
+    take_request(clone(fields))
+}
+
+/// Like request, but the result keeps the given names and values instead of copies.
+pub fn take_request(take fields: List[qpack.Field]) -> Result[Request, MessageError] {
+    let head = request_head(fields)?
+    let mut all = take fields
+    let method = replace(mut all[head.method].value, list.new())
+    let scheme = take_value(mut all, head.scheme)
+    let authority = take_value(mut all, head.authority)
+    let path = take_value(mut all, head.path)
+    let protocol = take_value(mut all, head.protocol)
+    drop_pseudo(mut all, head.count)
     Ok(Request(
-        method: take m,
+        method: take method,
         scheme: take scheme,
         authority: take authority,
         path: take path,
         protocol: take protocol,
-        fields: clone(list.slice(fields, pseudo, list.len(fields))),
+        fields: take all,
     ))
 }
 
 pub fn response(fields: List[qpack.Field]) -> Result[Response, MessageError] {
+    take_response(clone(fields))
+}
+
+/// Like response, but the result keeps the given names and values instead of copies.
+pub fn take_response(take fields: List[qpack.Field]) -> Result[Response, MessageError] {
     if field_prefix(fields)? != 1
         || fields[0].name != string.as_bytes(":status")
         || list.len(fields[0].value) != 3 {
@@ -243,7 +298,9 @@ pub fn response(fields: List[qpack.Field]) -> Result[Response, MessageError] {
     if status < 100 || status > 599 || status == 101 {
         return Error(Malformed)
     }
-    Ok(Response(status: status, fields: clone(list.slice(fields, 1, list.len(fields)))))
+    let mut rest = take fields
+    drop_pseudo(mut rest, 1)
+    Ok(Response(status: status, fields: take rest))
 }
 
 pub fn trailers(fields: List[qpack.Field]) -> Result[(), MessageError] noalloc {
@@ -253,11 +310,15 @@ pub fn trailers(fields: List[qpack.Field]) -> Result[(), MessageError] noalloc {
     Ok(())
 }
 
-pub fn push_status(status: u16, mut fields: List[qpack.Field]) {
+fn status_field(status: u16) -> qpack.Field {
     let mut value = string.new()
     let n: u64 = int.widen(status)
     string.push_uint(mut value, n, 10, 3, '0')
-    list.push(mut fields, qpack.Field(name: b":status", value: string.into_bytes(take value)))
+    qpack.Field(name: b":status", value: string.into_bytes(take value))
+}
+
+pub fn push_status(status: u16, mut fields: List[qpack.Field]) {
+    list.push(mut fields, status_field(status))
 }
 
 /// Parse Content-Length without allocating. Repeated values are permitted only when equal.

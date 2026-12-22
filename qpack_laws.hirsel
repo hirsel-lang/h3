@@ -519,3 +519,73 @@ fn static_lookup_matches_linear_scan() -> Result[(), ()] {
     }
     Ok(())
 }
+
+fn accepted(name: Bytes, value: Bytes) -> bool {
+    match message.trailers(list_f1(f(name, value))) {
+        Ok(()) => true,
+        Error(_) => false,
+    }
+}
+
+/// RFC 9110 §5.6.2 tchar and §5.5 field values, with RFC 9114 §4.2's lowercase names, written
+/// out here. Every byte takes every place a 16- or 32-byte step could treat differently.
+@test
+fn every_byte_of_a_field_line_follows_rfc_9110() -> Result[(), String] {
+    let symbols = b"!#$%&'*+-.^_`|~"
+    for at in [0u64, 1u64, 15u64, 16u64, 17u64, 33u64, 47u64] {
+        for tail in [0u64, 1u64, 15u64, 31u64] {
+            for n in 0u64 .. 256 {
+                let b: u8 = int.narrow(n)
+                let mut text: Bytes = list.new()
+                for _ in 0u64 .. at {
+                    list.push(mut text, b'a')
+                }
+                list.push(mut text, b)
+                for _ in 0u64 .. tail {
+                    list.push(mut text, b'a')
+                }
+                let name_ok = (b >= b'a' && b <= b'z')
+                    || (b >= b'0' && b <= b'9')
+                    || list.contains(symbols, b)
+                let value_ok = b == 9 || (b >= 32 && b != 127)
+                let named = accepted(text, b"v")
+                let valued = accepted(b"x-name", text)
+                if named != name_ok || valued != value_ok {
+                    return Error(
+                        "byte \(n) at \(at) of \(at + tail + 1): name \(named), value \(valued)",
+                    )
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// RFC 9114 §4.2. The near misses share a length with a forbidden name.
+@test
+fn only_connection_specific_fields_are_refused() -> Result[(), String] {
+    for (
+        name,
+        value,
+        ok,
+    ) in [
+        (b"connection", b"close", false),
+        (b"keep-alive", b"5", false),
+        (b"proxy-connection", b"close", false),
+        (b"transfer-encoding", b"chunked", false),
+        (b"upgrade", b"h2c", false),
+        (b"te", b"gzip", false),
+        (b"te", b"trailers", true),
+        (b"dt", b"gzip", true),
+        (b"referer", b"/", true),
+        (b"set-cookie", b"a=b", true),
+        (b"sec-fetch-site-x", b"1", true),
+        (b"if-modified-since", b"0", true),
+        (b":path", b"/", false),
+    ] {
+        if accepted(name, value) != ok {
+            return Error("field \(list.len(name)) bytes long, expected \(ok)")
+        }
+    }
+    Ok(())
+}

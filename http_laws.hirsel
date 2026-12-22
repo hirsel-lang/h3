@@ -575,6 +575,23 @@ fn early_hints_shared_body_and_goaway() -> Result[(), ()] {
     } else {
         fail("missing request")
     }
+    for (
+        name,
+        value,
+    ) in [
+        (b":status", b"200"),
+        (b":path", b"/"),
+        (b"connection", b"close"),
+        (b"X-Upper", b"1"),
+        (b"x", b"a\r\nb: c"),
+    ] {
+        if let Some(mut conn) = server.h {
+            match h3.respond(mut conn, mut server.q, id, 200, list_f1(f(name, value)), false) {
+                Error(Message) => (),
+                _ => fail("a field no response may carry must not be sent"),
+            }
+        }
+    }
     answer(mut server, id, 103, list_f1(f(b"link", b"</style.css>; rel=preload")), false)
     answer(mut server, id, 200, list.new(), false)
     settle(mut client, mut server, 2000000)

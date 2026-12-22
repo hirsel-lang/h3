@@ -213,11 +213,9 @@ fn named(t: Table, is_static: bool, index: u64) -> Result[Field, QpackError] {
         if index >= STATIC_COUNT {
             return Error(Decompression)
         }
-        let mut name: Bytes = list.new()
-        let mut value: Bytes = list.new()
-        push_static_name(index, mut name)
-        push_static_value(index, mut value)
-        return Ok(Field(name: take name, value: take value))
+        let (a, b, c, d) = static_bounds(index)
+        let text = string.as_bytes(STATIC_TEXT)
+        return Ok(Field(name: clone(list.slice(text, a, b)), value: clone(list.slice(text, c, d))))
     }
     let Some(entry) = table_entry(t, index) else {
         return Error(Decompression)
@@ -230,9 +228,8 @@ fn copy_name(t: Table, is_static: bool, index: u64) -> Result[Bytes, QpackError]
         if index >= STATIC_COUNT {
             return Error(Decompression)
         }
-        let mut name: Bytes = list.new()
-        push_static_name(index, mut name)
-        return Ok(take name)
+        let (a, b, _, _) = static_bounds(index)
+        return Ok(clone(list.slice(string.as_bytes(STATIC_TEXT), a, b)))
     }
     let Some(entry) = table_entry(t, index) else {
         return Error(Decompression)

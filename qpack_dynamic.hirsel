@@ -494,17 +494,62 @@ pub fn encode(
     mut instructions: Bytes,
     mut out: Bytes,
 ) -> Result[bool, QpackError] {
+    encode_headed(mut e, stream, list.new(), fields, mut instructions, mut out)
+}
+
+type Lines {
+    out: Bytes,
+    oldest: u64,
+    required: u64
+}
+
+/// Encode one section holding head followed by fields.
+pkg fn encode_headed(
+    mut e: Encoder,
+    stream: u64,
+    head: List[Field],
+    fields: List[Field],
+    mut instructions: Bytes,
+    mut out: Bytes,
+) -> Result[bool, QpackError] {
     if e.capacity < FIELD_OVERHEAD {
-        encode_section(fields, mut out)
+        encode_section(head, mut out)
+        for f in fields {
+            write_static_field(f, true, mut out)
+        }
         return Ok(false)
     }
     let base = e.table.inserts
     let blocking = can_block(e, stream)
+    let mut lines = Lines(out: list.new(), oldest: wire.MAX_VARINT, required: 0)
+    encode_lines(mut e, base, blocking, head, mut instructions, mut lines)?
+    encode_lines(mut e, base, blocking, fields, mut instructions, mut lines)?
+    let prefix_base = if lines.required == 0 {
+        0u64
+    } else {
+        base
+    }
+    write_field_prefix(lines.required, prefix_base, e.table.max_capacity, mut out)
+    list.append(mut out, lines.out)
+    if lines.required != 0 {
+        list.push(
+            mut e.pending,
+            Outstanding(stream: stream, oldest: lines.oldest, required: lines.required),
+        )
+    }
+    Ok(lines.required != 0)
+}
+
+fn encode_lines(
+    mut e: Encoder,
+    base: u64,
+    blocking: bool,
+    fields: List[Field],
+    mut instructions: Bytes,
+    mut lines: Lines,
+) -> Result[(), QpackError] {
     let references = list.len(e.pending) < e.pending_limit
     let protected = protected_insert(e)
-    let mut oldest = wire.MAX_VARINT
-    let mut required = 0u64
-    let mut lines: Bytes = list.new()
     for f in fields {
         let (exact, name) = find_static(f.name, f.value)
         let mut index: Option[u64] = None
@@ -518,7 +563,7 @@ pub fn encode(
                     e.table,
                     e.capacity,
                     field_size(f),
-                    order.min(protected, oldest),
+                    order.min(protected, lines.oldest),
                 ) {
                 if e.table.capacity == 0 {
                     http_wire.field_coding.write_prefixed(e.capacity, 5, 0x20, mut instructions)
@@ -531,25 +576,15 @@ pub fn encode(
         }
         if let Some(i) = index {
             if i < e.peer_known || blocking {
-                write_index(base, i, mut lines)
-                oldest = order.min(oldest, i)
-                required = order.max(required, i + 1)
+                write_index(base, i, mut lines.out)
+                lines.oldest = order.min(lines.oldest, i)
+                lines.required = order.max(lines.required, i + 1)
                 continue
             }
         }
-        write_static_field(f, true, mut lines)
+        write_static_field(f, true, mut lines.out)
     }
-    let prefix_base = if required == 0 {
-        0u64
-    } else {
-        base
-    }
-    write_field_prefix(required, prefix_base, e.table.max_capacity, mut out)
-    list.append(mut out, lines)
-    if required != 0 {
-        list.push(mut e.pending, Outstanding(stream: stream, oldest: oldest, required: required))
-    }
-    Ok(required != 0)
+    Ok(())
 }
 
 /// Release references for a dynamic section whose bytes were never queued for sending.
