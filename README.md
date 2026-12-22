@@ -12,7 +12,7 @@ group steers QUIC connection IDs to their issuing units. Each member has
 32,768. A full queue discards new datagrams. Each endpoint allows at most
 `connections_per_unit` connections including incomplete handshakes.
 
-Pass the group to `h3.serve` with a clock, tasks, random source, one
+Pass the group to `h3.serve` with a clock, tasks, stderr, random source, one
 `quic.handshake.Identity`, a control, one seed per unit, a factory and a handler.
 The supervisor checks the certificate against its TLS signing key and shares
 the same generation and sealed QUIC keys across units. The factory receives
@@ -25,7 +25,10 @@ give the supervisor one available core per unit in `Control.cores`.
 The handler receives mutable unit state, a QUIC connection handle, mutable H3
 and QUIC state and one H3 event. It runs on the endpoint loop, so waiting in
 the handler delays every connection on its unit. Call `h3.release` when done
-with a request. Returning an error closes that connection.
+with a request. Returning an error closes that connection. A handler trap or
+budget failure loses the unit. During drain the supervisor reports each cause
+kind at most once to stderr, with its site and any capacity figures. It omits
+request data, header values and failure text. Cancellation is silent.
 
 Use capacity-one channels for `ready` and `stop`. The supervisor sends one
 `()` after every member is ready. A failed start closes the channel without

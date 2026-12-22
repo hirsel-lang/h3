@@ -11,7 +11,7 @@ fn group_limits(units: u64) -> h3.ServerLimits {
     )
 }
 
-type Action: cross = Normal | Refuse | WrongAlpn | Wait(Client[Client[()]]) | Lose
+type Action: cross = Normal | Refuse | WrongAlpn | Wait(Client[Client[()]]) | Lose | Exhaust
 
 type Seed: cross {
     expected: u64,
@@ -20,19 +20,24 @@ type Seed: cross {
 
 type Local {
     index: u64,
-    lose: bool
+    lose: bool,
+    exhaust: bool
 }
 
 fn make_member(take seed: Seed, index: u64) -> Option[(h3.Options, Local)] waits {
     assert(seed.expected == index)
     let mut t = transport()
     let mut lose = false
+    let mut exhaust = false
     let Seed(action: take action, ..) = take seed
     match take action {
         Normal => (),
         Refuse => return None,
         WrongAlpn => {
             t.alpn[0] = "h2"
+        },
+        Exhaust => {
+            exhaust = true
         },
         Lose => {
             lose = true
@@ -43,7 +48,7 @@ fn make_member(take seed: Seed, index: u64) -> Option[(h3.Options, Local)] waits
             result.unwrap(conn.receive(rx))
         },
     }
-    Some((h3.options(take t), Local(index, lose)))
+    Some((h3.options(take t), Local(index, lose, exhaust)))
 }
 
 fn answer_request(
@@ -55,6 +60,10 @@ fn answer_request(
 ) -> Result[(), h3.Error] waits {
     match event {
         Requested(id, r) => {
+            if state.exhaust {
+                let huge: Bytes = list.with_capacity(16777216)
+                fail("handler exceeded unit budget")
+            }
             if state.lose {
                 fail("handler terminated")
             }
@@ -74,6 +83,7 @@ fn answer_request(
 
 type Job: send {
     group: h3.Group,
+    err: Stderr,
     clock: Clock,
     tasks: Tasks,
     random: Random,
@@ -84,6 +94,7 @@ type Job: send {
 fn run_group(take job: Job) -> Result[(), h3.ServerError] waits {
     let Job(
         group: take group,
+        err,
         clock,
         tasks,
         random,
@@ -94,6 +105,7 @@ fn run_group(take job: Job) -> Result[(), h3.ServerError] waits {
         take group,
         clock,
         tasks,
+        err,
         random,
         identity(),
         take control,
@@ -110,7 +122,13 @@ type Running {
     server: Task[Result[(), h3.ServerError]]
 }
 
+fn discard() -> Stderr {
+    let (err, _) = provide.stderr(bytes 0, None)
+    err
+}
+
 fn launch(
+    err: Stderr,
     n: Net,
     clock: Clock,
     tasks: Tasks,
@@ -129,7 +147,15 @@ fn launch(
         list.push(mut seeds, Seed(expected: i, action: Normal))
     }
     list.push(mut seeds, Seed(expected: limits.units - 1, action: take last))
-    let job = Job(group: take group, clock, tasks, random, control: take control, seeds: take seeds)
+    let job = Job(
+        group: take group,
+        err,
+        clock,
+        tasks,
+        random,
+        control: take control,
+        seeds: take seeds,
+    )
     let server = task.spawn(tasks, bytes 25165824, take job, run_group)
     Running(address, ready: take started, stop: take shutdown, server: take server)
 }
@@ -171,7 +197,7 @@ fn server_waits_for_last_factory(
         ready: take ready,
         stop: take stop,
         server: take server,
-    ) = launch(n, clock, tasks, random, group_limits(2), Wait(take tx), None)
+    ) = launch(discard(), n, clock, tasks, random, group_limits(2), Wait(take tx), None)
     let gate = result.unwrap(conn.receive(rx))
     let Error(Empty) = channel.try_receive(ready) else {
         fail("early ready")
@@ -214,6 +240,7 @@ fn server_rolls_back_partial_group(
             stop: _,
             server: take server,
         ) = launch(
+            discard(),
             n,
             clock,
             tasks,
@@ -390,7 +417,7 @@ fn server_keeps_the_owner_when_full(
         ready: take ready,
         stop: take stop,
         server: take server,
-    ) = launch(n, clock, tasks, random, group_limits(2), Normal, None)
+    ) = launch(discard(), n, clock, tasks, random, group_limits(2), Normal, None)
     result.unwrap(channel.receive(ready))
     let mut first = online(n, clock, address, 0)
     let mut excess = dial(n, clock, address, 0, 100)
@@ -429,7 +456,7 @@ fn server_drains_an_accepted_request_after_both_goaways(
         ready: take ready,
         stop: take stop,
         server: take server,
-    ) = launch(n, clock, tasks, random, group_limits(2), Normal, None)
+    ) = launch(discard(), n, clock, tasks, random, group_limits(2), Normal, None)
     result.unwrap(channel.receive(ready))
     let mut peer = online(n, clock, address, 1)
     let id = wait_request(mut peer)
@@ -463,6 +490,58 @@ fn server_drains_an_accepted_request_after_both_goaways(
 }
 
 @test
+fn server_handler_failure_reports_only_kind_site_and_budget(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+) -> Result[(), ()] waits {
+    for budget in [false, true] {
+        let (err, take capture) = std.sim.io.start_capture_stderr(tasks, bytes 16384, 4096, None)
+        let action: Action = if budget {
+            Exhaust
+        } else {
+            Lose
+        }
+        let Running(
+            address,
+            ready: take ready,
+            stop: _,
+            server: take server,
+        ) = launch(err, n, clock, tasks, random, group_limits(1), take action, None)
+        result.unwrap(channel.receive(ready))
+        let mut peer = online(n, clock, address, 0)
+        let _ = client_get(mut peer.side)
+        turn(mut peer)
+        let Ok(Error(UnitLost)) = task.join(take server) else {
+            fail("expected lost member")
+        }
+        let log = result.unwrap(string.from_utf8(result.unwrap(task.join(take capture))))
+        let line = option.unwrap(std.string.strip_suffix(log, "\n"))
+        let why = option
+            .unwrap(std.string.strip_prefix(line, "HTTP/3 handler status=UNIT_LOST reason="))
+        if budget {
+            let details = option.unwrap(std.string.strip_prefix(why, "Capacity@"))
+            let (
+                site,
+                left,
+            ) = option
+                .unwrap(std.string.split_once(
+                details,
+                " knob=unit_bytes limit=8388608 amount=16777216 available=",
+            ))
+            let _: u64 = result.unwrap(int.parse(site))
+            let available: u64 = result.unwrap(int.parse(left))
+            assert(available < 8388608)
+        } else {
+            let site = option.unwrap(std.string.strip_prefix(why, "Fail@"))
+            let _: u64 = result.unwrap(int.parse(site))
+        }
+    }
+    Ok(())
+}
+
+@test
 fn server_lost_member_drains_its_sibling(
     n: Net,
     clock: Clock,
@@ -474,7 +553,7 @@ fn server_lost_member_drains_its_sibling(
         ready: take ready,
         stop: _,
         server: take server,
-    ) = launch(n, clock, tasks, random, group_limits(2), Lose, None)
+    ) = launch(discard(), n, clock, tasks, random, group_limits(2), Lose, None)
     result.unwrap(channel.receive(ready))
     let mut first = online(n, clock, address, 0)
     let id = client_get(mut first.side)
@@ -511,6 +590,7 @@ fn server_deadlines_reclaim_stalled_exchanges(
             stop: take stop,
             server: take server,
         ) = launch(
+            discard(),
             n,
             clock,
             tasks,
@@ -558,7 +638,7 @@ fn server_startup_deadline_cancels_the_factory(
         ready: take ready,
         stop: _,
         server: take server,
-    ) = launch(n, clock, tasks, random, limits, Wait(take tx), None)
+    ) = launch(discard(), n, clock, tasks, random, limits, Wait(take tx), None)
     let gate = result.unwrap(conn.receive(rx))
     let Error(Closed(_)) = channel.receive(ready) else {
         fail("startup timeout reported ready")
@@ -602,6 +682,7 @@ fn server_refuses_a_mismatched_signer_before_ready(
         take group,
         clock,
         tasks,
+        discard(),
         random,
         take wrong,
         take control,

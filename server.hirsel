@@ -165,9 +165,62 @@ type Watch: send {
     events: Client[Notice]
 }
 
-fn watch_unit(take watch: Watch) waits {
-    let _ = conn.receive(watch.life)
+// A waiting handler cannot run inside isolate. On unwind, mark the existing
+// exit notification so a failure in the endpoint itself stays distinguishable.
+resource type Lifetime {
+    life: Client[()],
+    in_handler: bool
+} drop(member) {
+    if member.in_handler {
+        let _ = conn.try_send(member.life, ())
+    }
+}
+
+fn watch_unit(take watch: Watch) -> bool waits {
+    let active = result.is_ok(conn.receive(watch.life))
     let _ = conn.send(watch.events, Exited)
+    active
+}
+
+type Member {
+    unit: Task[Outcome],
+    watcher: Task[bool]
+}
+
+fn report(mut lines: String, mut seen: u64, causes: Causes, limit: u64) {
+    for cause in causes {
+        let (bit, name): (u64, String) = match cause.kind {
+            Overflow => (1, "Overflow"),
+            Bounds => (2, "Bounds"),
+            Division => (4, "Division"),
+            Unwrap => (8, "Unwrap"),
+            Fail(_) => (16, "Fail"),
+            Cancelled => return,
+            Capacity(_) => (32, "Capacity"),
+            OutOfTime(_) => (64, "OutOfTime"),
+            Stack => (128, "Stack"),
+        }
+        if seen & bit != 0 {
+            return
+        }
+        seen = seen | bit
+        string.push(
+            mut lines, "HTTP/3 handler status=UNIT_LOST reason=\(name)@\(site_word(cause.site))",
+        )
+        if let Capacity(cap) = cause.kind {
+            string.push(
+                mut lines, " knob=unit_bytes limit=\(limit) amount=\(cap.requested) available=\(cap.available)",
+            )
+        }
+        string.push_char(mut lines, '\n')
+        return
+    }
+}
+
+fn write_reports(take job: (Stderr, String, Sender[()])) waits {
+    let (err, take lines, take done) = take job
+    let _ = stderr.write(err, lines)
+    let _ = channel.try_send(done, ())
 }
 
 type Stop: send {
@@ -186,11 +239,13 @@ fn watch_stop(take watch: Stop) waits {
 }
 
 fn drain_units(
-    mut units: List[Task[Outcome]],
+    mut units: List[Member],
     members: List[Client[Command]],
     events: Inbox[Notice],
     clock: Clock,
-    cap: u64,
+    tasks: Tasks,
+    err: Stderr,
+    limits: ServerLimits,
 ) -> Result[(), ServerError] waits {
     let mut remaining = list.len(units)
     let mut failed = false
@@ -203,7 +258,7 @@ fn drain_units(
         },
         _ => return Error(UnitLost),
     }
-    let deadline = order.min(until, int.saturating_add(host.mono_ns(clock), cap))
+    let deadline = order.min(until, int.saturating_add(host.mono_ns(clock), limits.drain_ns))
     for member in members {
         if let Error(_) = conn.try_send(member, Drain(deadline)) {
             failed = true
@@ -221,18 +276,36 @@ fn drain_units(
     let mut expired = remaining != 0
     if expired {
         for i in 0u64 .. list.len(units) {
-            task.cancel(mut units[i])
+            task.cancel(mut units[i].unit)
         }
     }
-    while let Some(take unit) = list.pop(mut units) {
+    let mut seen = 0u64
+    let mut lines = string.new()
+    while let Some(Member(unit: take unit, watcher: take watcher)) = list.pop(mut units) {
+        let active = task.join(take watcher)
         match task.join(take unit) {
             Ok(Drained) => (),
+            Error(Failed(causes)) => {
+                failed = true
+                if let Ok(true) = active {
+                    report(mut lines, mut seen, causes, limits.unit_bytes)
+                }
+            },
             Ok(Expired) => {
                 expired = true
             },
             _ => {
                 failed = true
             },
+        }
+    }
+    if seen != 0 {
+        let (take done, take ack): (Sender[()], Receiver[()]) = channel.new(1)
+        if let Ok(
+            take writer,
+        ) = task.try_spawn(tasks, bytes 8192, (err, take lines, take done), write_reports) {
+            let _ = channel.receive_until(ack, At(clock, deadline))
+            let _ = std.task.cancel_join(take writer)
         }
     }
     if expired {
@@ -251,6 +324,7 @@ pub fn serve[X: cross, S](
     take group: Group,
     clock: Clock,
     tasks: Tasks,
+    err: Stderr,
     random: Random,
     take identity: quic.handshake.Identity,
     take control: Control,
@@ -276,8 +350,7 @@ pub fn serve[X: cross, S](
         Capacity,
     ] = conn.new(limits.units + 1, bytes 0)
     let (take tx, take rx) = take notices ?=> |_| NoRoom
-    let mut units: List[Task[Outcome]] = list.with_capacity(limits.units)
-    let mut watchers: List[Task[()]] = list.with_capacity(limits.units)
+    let mut units: List[Member] = list.with_capacity(limits.units)
     let mut members: List[Client[Command]] = list.with_capacity(limits.units)
     let mut pending = take seeds
     list.reverse(mut pending)
@@ -286,7 +359,6 @@ pub fn serve[X: cross, S](
         let (take life, take ended) = take pair ?=> |_| NoRoom
         let watch = Watch(life: take ended, events: conn.client(tx))
         let watcher = task.try_spawn(tasks, bytes 8192, take watch, watch_unit) ?=> |_| NoRoom
-        list.push(mut watchers, take watcher)
         let launch = Launch(
             socket: take socket,
             index: list.len(units),
@@ -311,7 +383,7 @@ pub fn serve[X: cross, S](
             None => task.spawn_unit(tasks, bytes limits.unit_bytes, take launch, run),
             Some(c) => task.spawn_unit_on(tasks, c, bytes limits.unit_bytes, take launch, run),
         }
-        list.push(mut units, take child ?=> |_| NoRoom)
+        list.push(mut units, Member(unit: take child ?=> |_| NoRoom, watcher: take watcher))
         match conn.receive_until(rx, At(clock, start_by)) {
             Ok(Online(take member)) => list.push(mut members, take member),
             Error(Empty) => return Error(Timeout),
@@ -327,11 +399,8 @@ pub fn serve[X: cross, S](
     for member in members {
         conn.try_send(member, Start) ?=> |_| UnitLost
     }
-    let result = drain_units(mut units, members, rx, clock, limits.drain_ns)
+    let result = drain_units(mut units, members, rx, clock, tasks, err, limits)
     let _ = std.task.cancel_join(take forward)
-    for take watcher in take watchers {
-        let _ = task.join(take watcher)
-    }
     take result
 }
 
@@ -378,6 +447,7 @@ fn dispatch[S](
     input: List[quic.Event],
     mut out: List[Event],
     mut state: S,
+    mut member: Lifetime,
     handler: fn(
         mut S,
         quic.ConnectionHandle,
@@ -416,7 +486,10 @@ fn dispatch[S](
             ended = true
         }
         for event in out {
-            if let Error(_) = handler(mut state, c, mut sessions.live[at].h, mut e, event) {
+            member.in_handler = true
+            let outcome = handler(mut state, c, mut sessions.live[at].h, mut e, event)
+            member.in_handler = false
+            if let Error(_) = outcome {
                 quic.close(mut e, c, wire.H3_INTERNAL_ERROR, b"")
                 ended = true
                 break
@@ -526,6 +599,10 @@ fn run_member[X: cross, S](take launch: Launch[X, S]) -> Outcome waits {
     let Ok((take tx, take rx)) = take pair else {
         return Lost
     }
+    let Ok(take guard) = Lifetime(life: take life, in_handler: false) else {
+        return Lost
+    }
+    let mut member = take guard
     if let Error(_) = conn.send(events, Online(take tx)) {
         return Lost
     }
@@ -554,6 +631,7 @@ fn run_member[X: cross, S](take launch: Launch[X, S]) -> Outcome waits {
             input,
             mut out,
             mut state,
+            mut member,
             handler,
         )
         list.clear(mut input)
@@ -566,7 +644,6 @@ fn run_member[X: cross, S](take launch: Launch[X, S]) -> Outcome waits {
             advance_shutdown(mut sessions, mut e)
             if list.is_empty(sessions.live) {
                 let sent = quic.drive(mut e, clock, mut socket, mut input, now)
-                drop(take life)
                 return if result.is_ok(sent) {
                     Drained
                 } else {
