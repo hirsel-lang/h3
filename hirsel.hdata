@@ -17,6 +17,7 @@ pkg_v1.Package(
         ("stream.hirsel", "stream"),
         ("control.hirsel", "control"),
         ("connection.hirsel", "h3"),
+        ("server.hirsel", "h3"),
     ],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
@@ -72,10 +73,15 @@ pkg_v1.Package(
             ("qpack_vectors.hirsel", "qpack"),
             ("qpack_http_laws.hirsel", "laws"),
             ("http_laws.hirsel", "laws"),
+            ("server_laws.hirsel", "laws"),
             ("tls_vectors.hirsel", "laws"),
         ],
         root_limit: Some(67108864),
-        grants: [],
+        grants: [
+            Tasks, Clock, Random, Cores(2),
+            Net(UdpBind(cidr: "127.0.0.1/32", first_port: 1024, last_port: 65535)),
+            Net(UdpSend(cidr: "127.0.0.1/32", first_port: 1024, last_port: 65535)),
+        ],
         runs: [],
     )),
 )
