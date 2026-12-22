@@ -1,6 +1,6 @@
 pkg_v1.Package(
     name: "hirsel.ai/h3",
-    version: "1.0.28",
+    version: "1.0.29",
     min_hirsel: "0.6.0",
     description: Some(
         "HTTP/3 request streams, bounded QPACK, and extensible HTTP priorities over QUIC.",

@@ -44,9 +44,10 @@ jobs:
         hirsel.ai/h3@1/laws/reset_exchange_frees_prefix_capacity_and_allows_drain
         hirsel.ai/h3@1/laws/rfc_9204_appendix_b
         hirsel.ai/h3@1/laws/seeded_peer_never_exceeds_qpack_bounds
+        hirsel.ai/h3@1/laws/simultaneous_large_uploads_all_finish_under_tight_windows
         hirsel.ai/h3@1/laws/static_lookup_matches_linear_scan
         hirsel.ai/h3@1/laws/zero_insert_count_cannot_have_negative_base
-      floors: '{".": 25}'
+      floors: '{".": 26}'
 
   released-toolchain:
     uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@cb2721d8d03a49262cef300103c831ff777bc34f

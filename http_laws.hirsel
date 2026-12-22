@@ -1226,3 +1226,227 @@ fn reset_exchange_frees_prefix_capacity_and_allows_drain() -> Result[(), ()] {
     release_slot(mut server, next)
     Ok(())
 }
+
+fn upload_chunk(index: u64, offset: u64, size: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(size)
+    let seed = index * 37 + 11
+    for i in 0u64 .. size {
+        list.push(mut out, int.truncate((seed + (offset + i) * 13) % 251))
+    }
+    take out
+}
+
+fn pump_lossy(
+    mut a: Side,
+    mut b: Side,
+    addr: Addr,
+    now: u64,
+    mut seq: u64,
+    drop_every: u64,
+) -> u64 {
+    let mut wire: Bytes = list.with_capacity(38400)
+    let mut tx: List[quic.Output] = list.with_capacity(33)
+    let mut input: List[quic.Event] = list.new()
+    let _ = quic.poll(mut a.q, mut wire, mut tx, now)
+    let mut n = 0u64
+    for p in tx {
+        if let Transmit(..) = p {
+            n += 1
+        }
+    }
+    quic.committed(mut a.q, now, n)
+    for p in tx {
+        if let Transmit(at: at, len: len, ..) = p {
+            seq += 1
+            if drop_every == 0 || seq % drop_every != 0 {
+                quic.receive_datagram(mut b.q, mut input, now, addr, 0, mut wire, at, len)
+            }
+        }
+    }
+    for ev in input {
+        if let Connected(c: id, ..) = ev {
+            b.handle = Some(id)
+        }
+    }
+    if let Some(mut conn) = b.h {
+        result.unwrap(h3.receive(mut conn, mut b.q, input, mut b.events))
+    }
+    while list.len(input) > 0 {
+        list.push(mut b.raw, list.remove(mut input, 0))
+    }
+    n
+}
+
+fn run_simultaneous_uploads(uploads: u64, size: u64, chunk_size: u64, gets: u64, drop_every: u64) {
+    let (c0, s0) = peers_with_streams(uploads + gets)
+    let mut client = take c0
+    let mut server = take s0
+    settle(mut client, mut server, 1)
+    connected(mut client, true)
+    connected(mut server, false)
+    let mut now = 1000000u64
+    settle(mut client, mut server, now)
+    let mut post_fields = get()
+    post_fields[0] = f(b":method", b"POST")
+    let mut upload_ids: List[quic.StreamId] = list.with_capacity(uploads)
+    let mut sent_c: List[u64] = list.with_capacity(uploads)
+    let mut received: List[u64] = list.with_capacity(uploads)
+    let mut finished_s: List[bool] = list.with_capacity(uploads)
+    let mut answered_c: List[bool] = list.with_capacity(uploads)
+    for i in 0u64 .. uploads {
+        let id = client_request(mut client, clone(post_fields), false)
+        let first = order.min(chunk_size, size)
+        let body = upload_chunk(i, 0, first)
+        send_body(mut client, id, quic.payload_whole(shared.new(take body)), first == size)
+        list.push(mut upload_ids, id)
+        list.push(mut sent_c, first)
+        list.push(mut received, 0)
+        list.push(mut finished_s, false)
+        list.push(mut answered_c, false)
+    }
+    let mut get_ids: List[quic.StreamId] = list.with_capacity(gets)
+    let mut get_done_c: List[bool] = list.with_capacity(gets)
+    for _ in 0u64 .. gets {
+        list.push(mut get_ids, client_get(mut client))
+        list.push(mut get_done_c, false)
+    }
+    let mut seq = 0u64
+    let mut done_uploads = 0u64
+    let mut done_gets = 0u64
+    let mut gets_finished_early = false
+    let mut steps = 0u64
+    while done_uploads < uploads || done_gets < gets {
+        steps += 1
+        if steps > 4000 {
+            let mut sum = 0u64
+            let mut sent_sum = 0u64
+            for i in 0u64 .. uploads {
+                sum += received[i]
+                sent_sum += sent_c[i]
+            }
+            let sh = option.unwrap(server.handle)
+            let sr0 = quic.received(server.q, sh, upload_ids[0])
+            let sr15 = quic.received(server.q, sh, upload_ids[uploads - 1])
+            fail(
+                "stalled: u=\(done_uploads)/\(uploads) g=\(done_gets)/\(gets) sent=\(sent_sum) sum=\(sum) sr0=\(sr0) srLast=\(sr15)",
+            )
+        }
+        now += if drop_every > 0 { 20000000 } else { 1000000 }
+        let _ = pump_lossy(mut client, mut server, CLIENT, now, mut seq, drop_every)
+        let _ = pump(mut server, mut client, SERVER, now)
+        // Feed next upload chunk whenever h3 has handed the previous frame to QUIC.
+        if let Some(mut conn) = client.h {
+            for i in 0u64 .. uploads {
+                if sent_c[i] < size {
+                    let next_len = order.min(chunk_size, size - sent_c[i])
+                    let body = upload_chunk(i, sent_c[i], next_len)
+                    let fin = sent_c[i] + next_len == size
+                    if let Ok(()) = h3.send_data(
+                        mut conn,
+                        mut client.q,
+                        upload_ids[i],
+                        quic.payload_whole(shared.new(take body)),
+                        fin,
+                    ) {
+                        sent_c[i] += next_len
+                    }
+                }
+            }
+        }
+        // Drain server events: answer small GETs immediately, finish completed uploads.
+        let mut sev: List[h3.Event] = list.new()
+        while list.len(server.events) > 0 {
+            list.push(mut sev, list.remove(mut server.events, 0))
+        }
+        for ev in sev {
+            match ev {
+                Cancelled(..) => fail("server cancelled an upload stream"),
+                Finished(id) => {
+                    for g in 0u64 .. gets {
+                        if get_ids[g] == id {
+                            answer(mut server, id, 200, list.new(), false)
+                            send_body(mut server, id, quic.payload_whole(shared.new(b"ok")), true)
+                            release_slot(mut server, id)
+                        }
+                    }
+                    for i in 0u64 .. uploads {
+                        if upload_ids[i] == id {
+                            assert(received[i] == size)
+                            finished_s[i] = true
+                            answer(mut server, id, 200, list.new(), false)
+                            send_body(mut server, id, quic.payload_whole(shared.new(b"ok")), true)
+                            release_slot(mut server, id)
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+        // Drain upload bodies in reverse order so later streams are never starved.
+        let mut r = uploads
+        while r > 0 {
+            r -= 1
+            if !finished_s[r] {
+                let mut chunk: Bytes = list.with_capacity(8192)
+                let n = read_body(mut server, upload_ids[r], mut chunk)
+                let seed = r * 37 + 11
+                let base = received[r]
+                for j in 0u64 .. n {
+                    let want: u8 = int.truncate((seed + (base + j) * 13) % 251)
+                    assert(chunk[j] == want)
+                }
+                received[r] = base + n
+            }
+        }
+        // Drain client events and response bodies.
+        let mut cev: List[h3.Event] = list.new()
+        while list.len(client.events) > 0 {
+            list.push(mut cev, list.remove(mut client.events, 0))
+        }
+        for ev in cev {
+            match ev {
+                Cancelled(..) => fail("client saw a cancelled upload stream"),
+                Body(id, _) => {
+                    let mut tmp: Bytes = list.with_capacity(16)
+                    let _ = read_body(mut client, id, mut tmp)
+                },
+                Finished(id) => {
+                    for g in 0u64 .. gets {
+                        if get_ids[g] == id && !get_done_c[g] {
+                            get_done_c[g] = true
+                            done_gets += 1
+                        }
+                    }
+                    for i in 0u64 .. uploads {
+                        if upload_ids[i] == id && !answered_c[i] {
+                            answered_c[i] = true
+                            done_uploads += 1
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+        if gets > 0 && done_gets == gets && done_uploads == 0 {
+            gets_finished_early = true
+        }
+    }
+    if gets > 0 {
+        assert(gets_finished_early)
+    }
+    settle(mut client, mut server, now + 20000000)
+    assert(drained(client) && drained(server))
+}
+
+/// Simultaneous large uploads exceeding QUIC's send_bytes and flow-control windows all
+/// complete without stalling or starving concurrent small requests, with and without loss.
+@test
+fn simultaneous_large_uploads_all_finish_under_tight_windows() -> Result[(), ()] {
+    // 16 x 256 KiB single-shot uploads (each 4x send_bytes, 4 MiB total) + 4 small GETs.
+    run_simultaneous_uploads(16, 262144, 262144, 4, 0)
+    // 16 x 256 KiB = 4 MiB in flight in 16 KiB zero-copy chunks (64x send_bytes) + 4 small GETs.
+    run_simultaneous_uploads(16, 262144, 16384, 4, 0)
+    // 4 x 128 KiB = 512 KiB single-shot uploads with 5% datagram loss.
+    run_simultaneous_uploads(4, 131072, 131072, 0, 20)
+    Ok(())
+}
