@@ -21,9 +21,31 @@ jobs:
     uses: hirsel-lang/.github/.github/workflows/package-laws.yml@531e32a566fcea47c5e1476d6097e4b40a23de1a
     with:
       required: |
-        hirsel.ai/h3@1/laws/qpack_errors_close_http3_with_the_rfc_codes
         hirsel.ai/h3@1/laws/absprio_scheduler_and_parser_match_rfc_9218
-      floors: '{".": 23}'
+        hirsel.ai/h3@1/laws/blocked_sections_remain_observable_and_can_be_reset
+        hirsel.ai/h3@1/laws/decoder_stays_within_advertised_bounds
+        hirsel.ai/h3@1/laws/dynamic_qpack_halves_168_module_header_bytes
+        hirsel.ai/h3@1/laws/early_hints_shared_body_and_goaway
+        hirsel.ai/h3@1/laws/encoder_enforces_the_peers_blocked_stream_limit
+        hirsel.ai/h3@1/laws/encoder_eviction_waits_for_section_feedback
+        hirsel.ai/h3@1/laws/extended_connect_refuses_websocket_and_accepts_webtransport
+        hirsel.ai/h3@1/laws/extended_connect_setting_controls_wire_and_admission
+        hirsel.ai/h3@1/laws/goaway_cutoff_admits_below_and_refuses_at_or_above
+        hirsel.ai/h3@1/laws/h3_handler_work_stays_bounded_under_reset_floods
+        hirsel.ai/h3@1/laws/large_shared_body_copies_only_once
+        hirsel.ai/h3@1/laws/malformed_response_resets_request_stream
+        hirsel.ai/h3@1/laws/max_push_id_persists_across_control_frames_and_reads
+        hirsel.ai/h3@1/laws/priority_update_overrides_header_in_both_arrival_orders
+        hirsel.ai/h3@1/laws/qpack_errors_close_http3_with_the_rfc_codes
+        hirsel.ai/h3@1/laws/qpack_request_waits_for_the_complete_encoder_instruction
+        hirsel.ai/h3@1/laws/request_authority_is_validated_before_dispatch
+        hirsel.ai/h3@1/laws/requests_an_http1_hop_would_read_differently_are_refused
+        hirsel.ai/h3@1/laws/reset_exchange_frees_prefix_capacity_and_allows_drain
+        hirsel.ai/h3@1/laws/rfc_9204_appendix_b
+        hirsel.ai/h3@1/laws/seeded_peer_never_exceeds_qpack_bounds
+        hirsel.ai/h3@1/laws/static_lookup_matches_linear_scan
+        hirsel.ai/h3@1/laws/zero_insert_count_cannot_have_negative_base
+      floors: '{".": 24}'
 
   released-toolchain:
     uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@531e32a566fcea47c5e1476d6097e4b40a23de1a

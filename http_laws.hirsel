@@ -347,6 +347,105 @@ fn request_authority_is_validated_before_dispatch() -> Result[(), ()] {
     Ok(())
 }
 
+/// RFC 9114 §4.1.2, §4.2, §4.3.1 and §10.3: a request an HTTP/1.1 hop would read as another
+/// request line or body length ends its stream with H3_MESSAGE_ERROR, whole or cut at a byte.
+/// Method is a token (RFC 9110 §9.1) and scheme follows RFC 3986 §3.1.
+@test
+fn requests_an_http1_hop_would_read_differently_are_refused() -> Result[(), String] {
+    let cases: List[
+        (Bytes, Bytes, Bytes, List[qpack.Field], Bytes, bool),
+    ] = [
+        (b"GET", b"https", b"/a?b=c", list.new(), b"", true),
+        (b"M-SEARCH", b"https", b"/", list.new(), b"", true),
+        (b"OPTIONS", b"https", b"*", list.new(), b"", true),
+        (b"GET", b"coap+tcp", b"x", list.new(), b"", true),
+        (b"GET /admin HTTP/1.1", b"https", b"/", list.new(), b"", false),
+        (b"GET\t/", b"https", b"/", list.new(), b"", false),
+        (b"GET", b"https", b"/ HTTP/1.1", list.new(), b"", false),
+        (b"GET", b"https", b"/a\tb", list.new(), b"", false),
+        (b"GET", b"https", b"admin", list.new(), b"", false),
+        (b"GET", b"https", b"http://other.test/", list.new(), b"", false),
+        (b"GET", b"https", b"*", list.new(), b"", false),
+        (b"GET", b"http://other.test/?", b"/", list.new(), b"", false),
+        (b"POST", b"https", b"/", list_f1(f(b"content-length", b"4")), b"body", true),
+        (b"POST", b"https", b"/", list_f1(f(b"content-length", b"4")), b"bodyG", false),
+        (b"POST", b"https", b"/", list_f1(f(b"content-length", b"4")), b"bod", false),
+        (
+            b"POST",
+            b"https",
+            b"/",
+            list_f2(f(b"content-length", b"4"), f(b"content-length", b"5")),
+            b"body",
+            false,
+        ),
+        (b"POST", b"https", b"/", list_f1(f(b"content-length", b"4, 5")), b"body", false),
+        (b"POST", b"https", b"/", list_f1(f(b"content-length", b"+4")), b"body", false),
+        (
+            b"POST",
+            b"https",
+            b"/",
+            list_f1(f(b"content-length", b"18446744073709551620")),
+            b"body",
+            false,
+        ),
+        (b"POST", b"https", b"/", list_f1(f(b"transfer-encoding", b"chunked")), b"body", false),
+        (b"POST", b"https", b"/", list_f1(f(b"x", b"a\ncontent-length: 9")), b"body", false),
+        (b"POST", b"https", b"/", list_f1(f(b"x", b"a\r\n b")), b"body", false),
+        (b"POST", b"https", b"/", list_f1(f(b"content-length ", b"4")), b"body", false),
+    ]
+    for row in 0u64 .. list.len(cases) {
+        let (method, scheme, path, extra, body, valid) = cases[row]
+        let mut fields = get()
+        fields[0] = f(b":method", method)
+        fields[1] = f(b":scheme", scheme)
+        fields[2] = f(b":authority", b"example.test")
+        fields[3] = f(b":path", path)
+        for x in extra {
+            list.push(mut fields, clone(x))
+        }
+        let mut wire_bytes = stream.headers(fields)
+        if !list.is_empty(body) {
+            list.append(mut wire_bytes, wire.frame(wire.FRAME_DATA, body))
+        }
+        for cut in 0u64 .. list.len(wire_bytes) {
+            let (c0, s0) = peers()
+            let mut client = take c0
+            let mut server = take s0
+            settle(mut client, mut server, 1)
+            connected(mut server, false)
+            let _ = raw_control(mut client)
+            let id = result.unwrap(quic.open(mut client.q, option.unwrap(client.handle), true))
+            let handle = option.unwrap(client.handle)
+            let mut now = 1000000u64
+            for (
+                part,
+                fin,
+            ) in [
+                (clone(list.slice(wire_bytes, 0, cut)), false),
+                (clone(list.slice(wire_bytes, cut, list.len(wire_bytes))), true),
+            ] {
+                // The server may already have stopped a refused stream.
+                let _ = quic.write(mut client.q, handle, id, part, fin)
+                settle(mut client, mut server, now)
+                if let Some(mut conn) = server.h {
+                    let mut got: Bytes = list.with_capacity(64)
+                    let _ = h3.read_data(mut conn, mut server.q, id, mut got, mut server.events)
+                }
+                settle(mut client, mut server, now + 1000000)
+                now += 2000000
+            }
+            if received_reset(client, id, 0x10e) == valid {
+                let mut message = string.from("row ")
+                string.push_uint(mut message, row, 10, 0, '0')
+                string.push(mut message, " cut ")
+                string.push_uint(mut message, cut, 10, 0, '0')
+                return Error(take message)
+            }
+        }
+    }
+    Ok(())
+}
+
 /// RFC 9114 §7.2.7 and the pinned h3spec MAX_PUSH_ID cases.
 @test
 fn max_push_id_persists_across_control_frames_and_reads() -> Result[(), ()] {

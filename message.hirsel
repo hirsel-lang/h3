@@ -77,6 +77,62 @@ fn set_once(mut slot: Option[Bytes], value: Bytes) -> Result[(), MessageError] {
     Ok(())
 }
 
+fn valid_method(method: Bytes) -> bool noalloc {
+    for b in method {
+        if !std.http1.token(b) {
+            return false
+        }
+    }
+    list.len(method) > 0
+}
+
+/// RFC 3986 §3.1.
+fn valid_scheme(scheme: Bytes) -> bool noalloc {
+    for i in 0u64 .. list.len(scheme) {
+        let b = scheme[i]
+        let alpha = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')
+        let later = (b >= b'0' && b <= b'9') || b == b'+' || b == b'-' || b == b'.'
+        if !alpha && !(i > 0 && later) {
+            return false
+        }
+    }
+    list.len(scheme) > 0
+}
+
+/// No space, tab, control or DEL: any of them would end an HTTP/1.1 request target.
+fn unbroken(value: Bytes) -> bool noalloc {
+    for b in value {
+        if b <= 0x20 || b == 0x7f {
+            return false
+        }
+    }
+    true
+}
+
+fn http_scheme(scheme: Bytes) -> bool {
+    std.http1.equal_ascii(scheme, b"http") || std.http1.equal_ascii(scheme, b"https")
+}
+
+/// RFC 9114 §4.3.1.
+fn validate_target(
+    method: Bytes,
+    scheme: Option[Bytes],
+    path: Option[Bytes],
+) -> Result[(), MessageError] {
+    if let Some(s) = scheme {
+        if !valid_scheme(s) {
+            return Error(Malformed)
+        }
+        if let Some(p) = path {
+            let asterisk = p == b"*" && method == b"OPTIONS"
+            if !unbroken(p) || (http_scheme(s) && p[0] != b'/' && !asterisk) {
+                return Error(Malformed)
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_authority(
     fields: List[qpack.Field],
     start: u64,
@@ -84,7 +140,7 @@ fn validate_authority(
     authority: Option[Bytes],
 ) -> Result[(), MessageError] {
     let http = match scheme {
-        Some(s) => std.http1.equal_ascii(s, b"http") || std.http1.equal_ascii(s, b"https"),
+        Some(s) => http_scheme(s),
         None => false,
     }
     let mut host: Option[u64] = None
@@ -97,7 +153,8 @@ fn validate_authority(
         }
     }
     if let Some(a) = authority {
-        if (http || scheme == None) && !std.http_connection_fields.valid_authority(a) {
+        if !unbroken(a)
+            || ((http || scheme == None) && !std.http_connection_fields.valid_authority(a)) {
             return Error(Malformed)
         }
         if let Some(i) = host {
@@ -137,6 +194,10 @@ pub fn request(fields: List[qpack.Field]) -> Result[Request, MessageError] {
     let Some(take m) = method else {
         return Error(Malformed)
     }
+    if !valid_method(m) {
+        return Error(Malformed)
+    }
+    validate_target(m, scheme, path)?
     if m == string.as_bytes("CONNECT") {
         if authority == None {
             return Error(Malformed)
