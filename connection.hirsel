@@ -597,11 +597,26 @@ pub fn send_trailers(
 
 /// Release a server request's handler slot after its work ends. Cancellation and FIN
 /// are transport events. They do not consume the handler's obligation to release the slot.
+/// A request body still arriving is stopped with H3_NO_ERROR, and no more events come from
+/// it. A response already begun continues.
 pub fn release(mut h: Connection, mut e: quic.Endpoint, id: quic.StreamId) -> Result[(), Error] {
     if h.client {
         return Error(State)
     }
     quic.release_bidi_credit(mut e, h.handle, id) ?=> |err| Transport(err)
+    let Some(k) = find(h, id) else {
+        return Ok(())
+    }
+    if let End = h.exchanges[k].phase {
+        return Ok(())
+    }
+    // RFC 9114 §4.1: the rest of the request is not needed, and the response stands.
+    let _ = quic.stop(mut e, h.handle, id, wire.H3_NO_ERROR)
+    h.exchanges[k].phase = End
+    h.exchanges[k].waiting = None
+    finish_exchange(mut h, k)
+    let cancelled = cancel_qpack(mut h, mut e, id)
+    close_on_error(h.handle, mut e, cancelled) ?=> |_| Capacity
     Ok(())
 }
 
@@ -883,6 +898,9 @@ pub fn read_data(
     let Some(k) = find(h, id) else {
         return Error(wire.H3_REQUEST_CANCELLED)
     }
+    if let End = h.exchanges[k].phase {
+        return Ok(0)
+    }
     match stream.read_data(mut h.exchanges[k].reader, mut e, h.handle, id, mut out) {
         Ok(n) => {
             if let Some(remaining) = h.exchanges[k].remaining {
@@ -1045,6 +1063,17 @@ fn opened(mut h: Connection, mut e: quic.Endpoint, id: quic.StreamId) -> Result[
     Ok(())
 }
 
+/// RFC 9114 §4.1: a server that answered early asks for no more of the request. QUIC has
+/// reset the sending half; the response keeps coming.
+fn end_upload(mut h: Connection, k: u64) noalloc {
+    let id = h.exchanges[k].id
+    forget_prefix(mut h, id)
+    h.exchanges[k].body_writer = None
+    h.exchanges[k].sent_fin = true
+    h.exchanges[k].tx_done = true
+    finish_exchange(mut h, k)
+}
+
 fn aborted(
     mut h: Connection,
     mut e: quic.Endpoint,
@@ -1066,6 +1095,15 @@ fn aborted(
         }
     }
     Ok(())
+}
+
+fn receive_ended(h: Connection, id: quic.StreamId) -> bool noalloc {
+    if let Some(k) = find(h, id) {
+        if let End = h.exchanges[k].phase {
+            return true
+        }
+    }
+    false
 }
 
 fn receives(
@@ -1100,18 +1138,17 @@ fn receives(
                     finish_exchange(mut h, k)
                 }
             },
-            Reset(
-                c: conn,
-                s: id,
-                code: code,
-                ..,
-            ) if conn == c => aborted(mut h, mut e, id, code, mut events)?,
-            Stopped(
-                c: conn,
-                s: id,
-                code: code,
-                ..,
-            ) if conn == c => aborted(mut h, mut e, id, code, mut events)?,
+            Reset(c: conn, s: id, code: code, ..) if conn == c => {
+                if !receive_ended(h, id) {
+                    aborted(mut h, mut e, id, code, mut events)?
+                }
+            },
+            Stopped(c: conn, s: id, code: code, ..) if conn == c => {
+                match find(h, id) {
+                    Some(k) if h.client && code == wire.H3_NO_ERROR => end_upload(mut h, k),
+                    _ => aborted(mut h, mut e, id, code, mut events)?,
+                }
+            },
             Closed(conn, _) if conn == c => {
                 for x in h.exchanges {
                     list.push(mut events, Cancelled(x.id, wire.H3_REQUEST_CANCELLED))

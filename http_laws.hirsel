@@ -249,6 +249,13 @@ fn read_body(mut side: Side, id: quic.StreamId, mut out: Bytes) -> u64 {
     fail("missing client")
 }
 
+fn drained(side: Side) -> bool {
+    match side.h {
+        Some(conn) => h3.quiescent(conn),
+        None => false,
+    }
+}
+
 fn shutdown_two_phase(mut side: Side) {
     if let Some(mut conn) = side.h {
         result.unwrap(h3.begin_shutdown(mut conn, mut side.q))
@@ -899,6 +906,53 @@ fn large_shared_body_copies_only_once() -> Result[(), ()] {
     let copied = quic.payload_bytes_copied(server.q, handle) - before
     assert(received == body)
     assert(copied == frame_head + len)
+    Ok(())
+}
+
+/// RFC 9114 §4.1: a server may answer before the request ends and ask for no more of it
+/// with H3_NO_ERROR. The whole response still arrives, and the stream goes on both sides:
+/// 12 such requests pass a limit of four streams. The client ends its upload, or never does.
+@test
+fn early_answer_keeps_the_response_and_frees_the_stream() -> Result[(), ()] {
+    let (c0, s0) = peers()
+    let mut client = take c0
+    let mut server = take s0
+    settle(mut client, mut server, 1)
+    connected(mut client, true)
+    connected(mut server, false)
+    let mut now = 1000000u64
+    let mut body: Bytes = list.with_capacity(20000)
+    list.fill(mut body, 20000, b'r')
+    for round in 0u64 .. 12 {
+        let mut fields = get()
+        fields[0] = f(b":method", b"POST")
+        let id = client_request(mut client, fields, false)
+        send_body(mut client, id, quic.payload_whole(shared.new(b"first")), false)
+        settle(mut client, mut server, now)
+        if round % 2 == 0 {
+            send_body(mut client, id, quic.payload_whole(shared.new(b"last")), true)
+        }
+        answer(mut server, id, 200, list.new(), false)
+        send_body(mut server, id, quic.payload_whole(shared.new(clone(body))), true)
+        release_slot(mut server, id)
+        let mut received: Bytes = list.with_capacity(20000)
+        for _ in 0u64 .. 32 {
+            now += 1000000
+            settle(mut client, mut server, now)
+            if list.len(received) < 20000 {
+                let mut chunk: Bytes = list.with_capacity(4096)
+                let _ = read_body(mut client, id, mut chunk)
+                list.append(mut received, chunk)
+            }
+        }
+        assert(received == body)
+        for ev in client.events {
+            if let Cancelled(..) = ev {
+                fail("an early answer cancelled the request")
+            }
+        }
+        assert(drained(client) && drained(server))
+    }
     Ok(())
 }
 

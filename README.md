@@ -10,6 +10,8 @@ Read DATA as it arrives with `h3.read_data`. Use `h3.respond` for response heade
 including 103 Early Hints, and `h3.send_data` to queue a shared payload slice.
 On the server, call `h3.release` once the handler finishes, including after a
 cancellation. Stream closure alone cannot replenish a handler's slot.
+A request body still arriving is then stopped with `H3_NO_ERROR`; the response
+continues.
 
 Call `h3.begin_shutdown` to send the first GOAWAY, then `h3.finish_shutdown` to
 send the final request cutoff. Use `h3.quiescent` to check when the request
