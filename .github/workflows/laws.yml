@@ -25,6 +25,7 @@ jobs:
         hirsel.ai/h3@1/laws/blocked_sections_remain_observable_and_can_be_reset
         hirsel.ai/h3@1/laws/decoder_stays_within_advertised_bounds
         hirsel.ai/h3@1/laws/dynamic_qpack_halves_168_module_header_bytes
+        hirsel.ai/h3@1/laws/early_answer_keeps_the_response_and_frees_the_stream
         hirsel.ai/h3@1/laws/early_hints_shared_body_and_goaway
         hirsel.ai/h3@1/laws/encoder_enforces_the_peers_blocked_stream_limit
         hirsel.ai/h3@1/laws/encoder_eviction_waits_for_section_feedback
@@ -45,7 +46,7 @@ jobs:
         hirsel.ai/h3@1/laws/seeded_peer_never_exceeds_qpack_bounds
         hirsel.ai/h3@1/laws/static_lookup_matches_linear_scan
         hirsel.ai/h3@1/laws/zero_insert_count_cannot_have_negative_base
-      floors: '{".": 24}'
+      floors: '{".": 25}'
 
   released-toolchain:
     uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@de81aaf202f6e4f8bf4fd2fd3b3295b92bf8b273
