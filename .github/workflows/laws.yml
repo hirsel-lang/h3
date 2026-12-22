@@ -57,9 +57,10 @@ jobs:
         hirsel.ai/h3@1/laws/server_startup_deadline_cancels_the_factory
         hirsel.ai/h3@1/laws/server_waits_for_last_factory
         hirsel.ai/h3@1/laws/server_wakes_for_an_unacked_reply_and_an_idle_sibling
+        hirsel.ai/h3@1/laws/server_wakes_parked_members_for_packets_connections_and_shutdown
         hirsel.ai/h3@1/laws/static_lookup_matches_linear_scan
         hirsel.ai/h3@1/laws/zero_insert_count_cannot_have_negative_base
-      floors: '{". --grant Tasks --grant Cores=2 --grant Random --grant Clock --grant Net": 36}'
+      floors: '{". --grant Tasks --grant Cores=2 --grant Random --grant Clock --grant Net": 37}'
 
   released-toolchain:
     uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@cb2721d8d03a49262cef300103c831ff777bc34f

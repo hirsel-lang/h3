@@ -136,6 +136,10 @@ fn generation(id: quic.handshake.Identity, random: Random) -> Result[Generation,
 
 type Outcome: cross = Drained | Expired | Lost
 
+const ROUND_NS: u64 = 5000000
+
+const QUIET_NS: u64 = 2 * ROUND_NS
+
 type Command: cross = Start | Drain(u64)
 
 type Notice: cross = Online(Client[Command]) | Exited | StopAt(u64)
@@ -146,6 +150,7 @@ type Launch[X: cross, S]: cross {
     limits: ServerLimits,
     clock: Clock,
     random: Random,
+    interrupt: Clock,
     generation: Generation,
     life: Client[()],
     events: Client[Notice],
@@ -241,6 +246,7 @@ fn watch_stop(take watch: Stop) waits {
 fn drain_units(
     mut units: List[Member],
     members: List[Client[Command]],
+    mut wake: ClockHand,
     events: Inbox[Notice],
     clock: Clock,
     tasks: Tasks,
@@ -264,6 +270,7 @@ fn drain_units(
             failed = true
         }
     }
+    core.clock.advance_to(mut wake, 1)
     while remaining > 0 && host.mono_ns(clock) < deadline {
         match conn.receive_until(events, At(clock, deadline)) {
             Ok(Exited) => {
@@ -353,6 +360,7 @@ pub fn serve[X: cross, S](
     let mut units: List[Member] = list.with_capacity(limits.units)
     let mut members: List[Client[Command]] = list.with_capacity(limits.units)
     let mut pending = take seeds
+    let (interrupt, mut wake) = provide.clock(0, 0)
     list.reverse(mut pending)
     for take socket in take sockets {
         let pair: Result[(Client[()], Inbox[()]), Capacity] = conn.new(1, bytes 0)
@@ -365,6 +373,7 @@ pub fn serve[X: cross, S](
             limits,
             clock,
             random,
+            interrupt,
             generation: Generation(
                 chain: clone(material.chain),
                 key: secret.share(material.key),
@@ -399,7 +408,7 @@ pub fn serve[X: cross, S](
     for member in members {
         conn.try_send(member, Start) ?=> |_| UnitLost
     }
-    let result = drain_units(mut units, members, rx, clock, tasks, err, limits)
+    let result = drain_units(mut units, members, mut wake, rx, clock, tasks, err, limits)
     let _ = std.task.cancel_join(take forward)
     take result
 }
@@ -535,6 +544,7 @@ fn run_member[X: cross, S](take launch: Launch[X, S]) -> Outcome waits {
         limits,
         clock,
         random,
+        interrupt,
         generation: take generation,
         life: take life,
         events: take events,
@@ -610,6 +620,7 @@ fn run_member[X: cross, S](take launch: Launch[X, S]) -> Outcome waits {
         return Lost
     }
     let mut deadline: Option[u64] = None
+    let mut quiet_at = int.saturating_add(host.mono_ns(clock), QUIET_NS)
     loop {
         if let Ok(Drain(at)) = conn.try_receive(rx) {
             deadline = Some(at)
@@ -636,9 +647,12 @@ fn run_member[X: cross, S](take launch: Launch[X, S]) -> Outcome waits {
             mut member,
             handler,
         )
-        list.clear(mut input)
         let now = host.mono_ns(clock)
-        let mut wake = int.saturating_add(now, 5000000)
+        if !list.is_empty(input) {
+            quiet_at = int.saturating_add(now, QUIET_NS)
+        }
+        list.clear(mut input)
+        let mut wake = int.saturating_add(now, ROUND_NS)
         if let Some(at) = deadline {
             if now >= at {
                 return Expired
@@ -653,6 +667,25 @@ fn run_member[X: cross, S](take launch: Launch[X, S]) -> Outcome waits {
                 }
             }
             wake = order.min(at, wake)
+        } else if now >= quiet_at {
+            let step = quic.drive_with_wait(
+                mut e,
+                clock,
+                mut socket,
+                mut input,
+                scoped fn(next: Option[u64]) -> Until {
+                    match next {
+                        Some(at) => At(clock, order.min(at, wake)),
+                        // Drain is queued before the shared clock advances, even if it races this wait.
+                        None => At(interrupt, 1),
+                    }
+                },
+            )
+            if let Error(_) = step {
+                return Lost
+            }
+            quiet_at = int.saturating_add(host.mono_ns(clock), QUIET_NS)
+            continue
         }
         if let Error(_) = quic.drive(mut e, clock, mut socket, mut input, wake) {
             return Lost

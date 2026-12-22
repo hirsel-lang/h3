@@ -287,7 +287,7 @@ fn target(initial: Bytes) -> u64 {
     bit
 }
 
-fn dial(n: Net, clock: Clock, address: Addr, index: u64, base: u64) -> Peer waits {
+fn peer_socket(n: Net) -> UdpSocket waits {
     let opts = UdpOptions(
         slots: 32,
         slot_bytes: 1536,
@@ -296,7 +296,11 @@ fn dial(n: Net, clock: Clock, address: Addr, index: u64, base: u64) -> Peer wait
         busy_poll_us: 0,
         stamps: None,
     )
-    let mut socket = result.unwrap(host.udp_open(n, false, opts))
+    result.unwrap(host.udp_open(n, false, opts))
+}
+
+fn dial(n: Net, clock: Clock, address: Addr, index: u64, base: u64) -> Peer waits {
+    let mut socket = peer_socket(n)
     let until = host.mono_ns(clock) + 5 * SECOND
     for seed in base .. (base + 32) {
         let mut e = result.unwrap(quic.endpoint(provide.random(seed), config(), list.new()))
@@ -457,6 +461,66 @@ fn server_wakes_for_an_unacked_reply_and_an_idle_sibling(
     finish_peer(mut peer, 4)
     result.unwrap(result.unwrap(task.join(take server)))
     assert(cores.available(reserved) == 2)
+    rebind(n, tasks, clock, address)
+    Ok(())
+}
+
+@test
+fn server_wakes_parked_members_for_packets_connections_and_shutdown(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+    reserved: Cores,
+) -> Result[(), ()] waits {
+    let Running(
+        address,
+        ready: take ready,
+        stop: take stop,
+        server: take server,
+    ) = launch(
+        discard(),
+        n,
+        clock,
+        tasks,
+        random,
+        group_limits(2),
+        Normal,
+        Some(result.unwrap(cores.split(reserved, 2))),
+    )
+    result.unwrap(channel.receive(ready))
+    let mut socket = peer_socket(n)
+    let mut packet: Bytes = list.with_capacity(1200)
+    list.append(mut packet, b"\xc0\x0a\x0a\x0a\x0a\x08a\x00\x01bcdef\x03xyz")
+    list.fill(mut packet, 1200 - list.len(packet), 0)
+    assert(target(packet) == 1)
+    let mut tx: List[UdpTx] = list.with_capacity(1)
+    list.push(mut tx, UdpTx(to: address, at: 0, len: 1200, ecn: 0, dscp: 0))
+    let mut buf: Bytes = list.with_capacity(1536)
+    let mut packets: List[UdpPacket] = list.with_capacity(1)
+    let quiet = SECOND / 20
+    let budget = SECOND / 4
+    host.sleep_until(clock, host.mono_ns(clock) + quiet)
+    let by = At(clock, host.mono_ns(clock) + budget)
+    assert(result.unwrap(host.udp_send(mut socket, packet, tx, by)) == 1)
+    assert(result.unwrap(host.udp_recv(mut socket, mut buf, mut packets, by)) == 1)
+    let UdpPacket(peer: from, truncated, ..) = packets[0]
+    assert(from == address && !truncated)
+    assert(buf == b"\xc0\x00\x00\x00\x00\x03xyz\x08a\x00\x01bcdef\x00\x00\x00\x01")
+
+    host.sleep_until(clock, host.mono_ns(clock) + quiet)
+    let connect_by = host.mono_ns(clock) + budget
+    let mut peer = online(n, clock, address, 1)
+    let id = client_get(mut peer.side)
+    response(mut peer, id, 201)
+    assert(host.mono_ns(clock) < connect_by)
+
+    // Member zero has never received a datagram.
+    let stop_by = host.mono_ns(clock) + budget
+    result.unwrap(channel.send(stop, At(clock, stop_by)))
+    finish_peer(mut peer, 4)
+    result.unwrap(result.unwrap(task.join(take server)))
+    assert(host.mono_ns(clock) < stop_by && cores.available(reserved) == 2)
     rebind(n, tasks, clock, address)
     Ok(())
 }
