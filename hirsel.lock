@@ -11,16 +11,16 @@ pkg_v1.Lock(
         )),
         ("hirsel.ai/h3@1", LockRow(
             kind: Member(
-                version: "1.0.31",
+                version: "1.0.32",
                 dir: ".",
             ),
             edges: ["hirsel.ai/bitpack@1", "hirsel.ai/http_wire@1", "hirsel.ai/quic@1", "std@1"],
         )),
         ("hirsel.ai/http_wire@1", LockRow(
             kind: Published(
-                version: "1.0.2",
-                root: "sha256:d877cc6d28d5ff9a5715cb1ba8ef803334b4f2afca1b0a1d0c6c326b06ddbce6",
-                source: Git(url: "https://github.com/hirsel-lang/http_wire", rev: "a47895ca9255d35e261bd9622222bbd547e11e19"),
+                version: "1.0.3",
+                root: "sha256:95a688f90f5b225d5086a00cf740968afa26386321888f49c242c610d8ef0ede",
+                source: Git(url: "https://github.com/hirsel-lang/http_wire", rev: "a33afb43b0a44de1dd9fb693baa1aaf5275ca7a0"),
             ),
             edges: ["std@1"],
         )),
