@@ -153,24 +153,28 @@ fn send_prefix(
 /// This many bytes go at once, so a side that sends nothing still acknowledges.
 const FEEDBACK_BYTES: u64 = 16
 
-fn owe_feedback(mut h: Connection, mut e: quic.Endpoint) -> Result[(), Error] {
+fn owe_feedback(mut h: Connection, mut e: quic.Endpoint) -> Result[(), u64] {
     if list.len(h.feedback) < FEEDBACK_BYTES {
         return Ok(())
     }
     send_feedback(mut h, mut e)
 }
 
-fn send_feedback(mut h: Connection, mut e: quic.Endpoint) -> Result[(), Error] {
+/// Instructions the queue has no room for stay owed, up to the queue's own size.
+fn send_feedback(mut h: Connection, mut e: quic.Endpoint) -> Result[(), u64] {
     if list.is_empty(h.feedback) {
         return Ok(())
     }
     let data = replace(mut h.feedback, list.new())
     let dec_stream = h.local[2]
-    let sent = send_prefix(mut h, mut e, dec_stream, data, false)
-    if let Error(_) = sent {
+    if let Error(_) = send_prefix(mut h, mut e, dec_stream, data, false) {
+        let most = list.len(data) > u32_size(h.limits.queued_prefix_bytes)
         h.feedback = take data
+        if most {
+            return Error(wire.H3_EXCESSIVE_LOAD)
+        }
     }
-    sent
+    Ok(())
 }
 
 fn flush_prefix(mut h: Connection, mut e: quic.Endpoint, id: quic.StreamId) -> Result[bool, Error] {
@@ -184,6 +188,16 @@ fn flush_prefix(mut h: Connection, mut e: quic.Endpoint, id: quic.StreamId) -> R
         }
     }
     Ok(true)
+}
+
+/// The peer has stopped this stream and QUIC takes no more bytes for it. The Stopped event that
+/// says so ends the exchange, so what is written before it is dropped.
+fn peer_stopped(h: Connection, e: quic.Endpoint, id: quic.StreamId, error: Error) -> bool noalloc {
+    match error {
+        Transport(UnknownStream) => true,
+        Transport(StreamState) => quic.reset_final_size(e, h.handle, id) != None,
+        _ => false,
+    }
 }
 
 fn has_prefix(h: Connection, id: quic.StreamId) -> bool noalloc {
@@ -500,6 +514,12 @@ fn send_fields(
     if !checked_fields(head, mut room) || !checked_fields(fields, mut room) {
         return Error(Capacity)
     }
+    // The peer needs every encoder instruction in order, so there must be room for them before
+    // the encoder changes.
+    let free = u32_size(h.limits.queued_prefix_bytes) - h.queued
+    if qpack.instruction_bytes(h.encode, h.peer_fields - room) > free {
+        return Error(Capacity)
+    }
     let quic.StreamId(n) = id
     let mut instructions: Bytes = list.new()
     // An encoded field takes no more than checked_fields charged for it.
@@ -515,25 +535,20 @@ fn send_fields(
     if list.len(instructions) > 0 {
         let enc_stream = h.local[1]
         if let Error(error) = send_prefix(mut h, mut e, enc_stream, instructions, false) {
-            // Encoder state has advanced. The connection must close if the peer cannot see
-            // those instructions in order.
-            let code = match error {
-                Transport(_) => wire.H3_CLOSED_CRITICAL_STREAM,
-                _ => wire.H3_EXCESSIVE_LOAD,
-            }
-            quic.close(mut e, h.handle, code, b"")
+            quic.close(mut e, h.handle, wire.H3_CLOSED_CRITICAL_STREAM, b"")
             return Error(error)
         }
     }
-    // What the queue has no room for stays owed.
     let _ = send_feedback(mut h, mut e)
-    let sent = send_prefix(mut h, mut e, id, list.slice(frame, at, end), fin)
-    if let Error(_) = sent {
+    if let Error(error) = send_prefix(mut h, mut e, id, list.slice(frame, at, end), fin) {
         if dynamic {
             qpack.discard_section(mut h.encode, n)
         }
+        if !peer_stopped(h, e, id, error) {
+            return Error(error)
+        }
     }
-    sent
+    Ok(())
 }
 
 /// Open a client request. The fields contain its pseudo-header fields followed by regular fields.
@@ -564,7 +579,8 @@ pub fn request(
     Ok(id)
 }
 
-/// Send informational (including 103 Early Hints) or final response headers.
+/// Send informational (including 103 Early Hints) or final response headers. After the peer stops
+/// the stream this drops them, as send_data and send_trailers do, and receive reports Cancelled.
 pub fn respond(
     mut h: Connection,
     mut e: quic.Endpoint,
@@ -686,7 +702,13 @@ pub fn send_data(
     }
     h.exchanges[k].body_writer = Some(body_write(take body, fin))
     h.exchanges[k].sent_fin = fin
-    flush_body(mut h, mut e, k)
+    if let Error(error) = flush_body(mut h, mut e, k) {
+        h.exchanges[k].body_writer = None
+        if !peer_stopped(h, e, id, error) {
+            return Error(error)
+        }
+    }
+    Ok(())
 }
 
 pub fn send_trailers(
@@ -712,8 +734,8 @@ pub fn send_trailers(
 
 /// Release a server request's handler slot after its work ends. Cancellation and FIN
 /// are transport events. They do not consume the handler's obligation to release the slot.
-/// A request body still arriving is stopped with H3_NO_ERROR, and no more events come from
-/// it. A response already begun continues.
+/// A request body still arriving is stopped with H3_NO_ERROR, and later calls of `receive`
+/// return no events for it. A response already begun continues.
 pub fn release(mut h: Connection, mut e: quic.Endpoint, id: quic.StreamId) -> Result[(), Error] {
     if h.client {
         return Error(State)
@@ -764,7 +786,7 @@ fn consume_headers(
         Error(_) => return Error(ConnectionFault(wire.QPACK_DECOMPRESSION_FAILED)),
         Ok(Decoded) => (),
     }
-    owe_feedback(mut h, mut e) ?=> |_| ConnectionFault(wire.H3_EXCESSIVE_LOAD)
+    owe_feedback(mut h, mut e) ?=> |code| ConnectionFault(code)
     let malformed: stream.Fault = StreamFault(wire.H3_MESSAGE_ERROR)
     match h.exchanges[k].phase {
         Head => {
@@ -911,8 +933,7 @@ fn cancel_qpack(mut h: Connection, mut e: quic.Endpoint, id: quic.StreamId) -> R
     let quic.StreamId(n) = id
     qpack.cancel(mut h.decode, n, mut h.feedback)
     // A reset already sends a packet.
-    send_feedback(mut h, mut e) ?=> |_| wire.H3_EXCESSIVE_LOAD
-    Ok(())
+    send_feedback(mut h, mut e)
 }
 
 /// Abort a tracked server exchange, including one blocked before Requested.
@@ -1036,7 +1057,8 @@ pub fn read_data(
                 list.truncate(mut events, before)
             },
             Error(StreamFault(code)) => {
-                cancel_exchange(mut h, mut e, k, code, mut events)?
+                let cancelled = cancel_exchange(mut h, mut e, k, code, mut events)
+                close_on_error(h.handle, mut e, cancelled)?
                 // The caller still gets the frames read before the fault.
                 return if got > 0 {
                     Ok(got)
@@ -1069,7 +1091,7 @@ fn qpack_encoder_readable(
         let (_, after, _) = qpack.decoder_usage(h.decode)
         if after > before {
             qpack.insert_count_increment(after - before, mut h.feedback)
-            owe_feedback(mut h, mut e) ?=> |_| wire.H3_EXCESSIVE_LOAD
+            owe_feedback(mut h, mut e)?
             let mut k = 0u64
             while k < list.len(h.exchanges) {
                 let s = h.exchanges[k].id
@@ -1261,10 +1283,11 @@ fn receives(
                 }
             },
             Writable(conn, id) if conn == c => {
-                let ready = flush_prefix(mut h, mut e, id) ?=> |_| wire.H3_INTERNAL_ERROR
-                if ready {
+                // QUIC refuses these bytes once the peer has stopped the stream or closed the
+                // connection. The event that says so comes later in the input and ends the call.
+                if let Ok(true) = flush_prefix(mut h, mut e, id) {
                     if let Some(k) = find(h, id) {
-                        flush_body(mut h, mut e, k) ?=> |_| wire.H3_INTERNAL_ERROR
+                        let _ = flush_body(mut h, mut e, k)
                     }
                 }
             },

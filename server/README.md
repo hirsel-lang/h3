@@ -26,8 +26,10 @@ give the supervisor one available core per unit in `Control.cores`.
 The handler receives mutable unit state, a QUIC connection handle, mutable H3
 and QUIC state and one H3 event. It runs on the endpoint loop, so waiting in
 the handler delays every connection on its unit. Call `h3.release` when done
-with a request. Returning an error closes that connection. A handler trap or
-budget failure loses the unit. During drain the supervisor reports each cause
+with a request. Returning an error for a request's event resets that request with
+`H3_INTERNAL_ERROR` and releases it. No more events come from it, and the other
+requests on the connection go on. An error for `Goaway` closes the connection. A
+handler trap or budget failure loses the unit. During drain the supervisor reports each cause
 kind at most once to stderr, with its site and any capacity figures. It omits
 request data, header values and failure text. Cancellation is silent.
 

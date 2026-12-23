@@ -448,6 +448,29 @@ fn owner(event: quic.Event) -> quic.ConnectionHandle {
     }
 }
 
+fn ended_early(failed: List[quic.StreamId], id: quic.StreamId) -> bool noalloc {
+    for s in failed {
+        if s == id {
+            return true
+        }
+    }
+    false
+}
+
+/// The request an event belongs to.
+fn request_of(event: h3.Event) -> Option[quic.StreamId] noalloc {
+    match event {
+        Requested(id, _) => Some(id),
+        Informational(id, _) => Some(id),
+        Responded(id, _) => Some(id),
+        Body(id, _) => Some(id),
+        Trailers(id, _) => Some(id),
+        Finished(id) => Some(id),
+        Cancelled(id, _) => Some(id),
+        Goaway(_) => None,
+    }
+}
+
 fn dispatch[S](
     mut sessions: Sessions,
     mut e: quic.Endpoint,
@@ -495,11 +518,30 @@ fn dispatch[S](
         if let Closed(..) = input[i] {
             ended = true
         }
+        // One QUIC event concerns one stream, but a blocked section can free several requests.
+        let mut failed: List[quic.StreamId] = list.new()
         for event in out {
+            let request = request_of(event)
+            if let Some(id) = request {
+                if ended_early(failed, id) {
+                    continue
+                }
+            }
             member.in_handler = true
             let outcome = handler(mut state, c, mut sessions.live[at].h, mut e, event)
             member.in_handler = false
             if let Error(_) = outcome {
+                if let Some(id) = request {
+                    let _ = h3.reset_stream(
+                        mut sessions.live[at].h,
+                        mut e,
+                        id,
+                        h3.wire.H3_INTERNAL_ERROR,
+                    )
+                    let _ = h3.release(mut sessions.live[at].h, mut e, id)
+                    list.push(mut failed, id)
+                    continue
+                }
                 quic.close(mut e, c, h3.wire.H3_INTERNAL_ERROR, b"")
                 ended = true
                 break

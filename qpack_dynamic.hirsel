@@ -571,6 +571,18 @@ pub fn encode(
     Ok(dynamic)
 }
 
+/// At most how many bytes encode_headed adds to `instructions` for fields of this size. It never
+/// evicts what it has just inserted, and an insertion is shorter than the entry it makes.
+pkg fn instruction_bytes(e: Encoder, fields: u64) -> u64 noalloc {
+    if e.capacity < FIELD_OVERHEAD {
+        return 0
+    }
+    order.min(fields, e.capacity + CAPACITY_BYTES)
+}
+
+/// The longest instruction that sets the table's capacity.
+const CAPACITY_BYTES: u64 = 11
+
 type Lines {
     oldest: u64,
     required: u64

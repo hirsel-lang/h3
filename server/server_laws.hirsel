@@ -71,6 +71,9 @@ fn answer_request(
                 quic.close(mut e, c, h3.wire.H3_NO_ERROR, b"")
                 return Ok(())
             }
+            if r.path == Some(b"/refused") {
+                return Error(Capacity)
+            }
             if r.path == Some(b"/wait") {
                 h3.respond(mut h, mut e, id, 103, list.new(), false)?
             }
@@ -858,5 +861,48 @@ fn refuses_a_mismatched_signer_before_ready(
         fail("wrong certificate went live")
     }
     rebind(n, tasks, clock, address)
+    Ok(())
+}
+
+/// RFC 9114 §8: a request's error resets its stream. bug: one request the handler gave up on
+/// closed the connection under every other request.
+@test
+fn a_handler_error_ends_only_its_own_request(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+) -> Result[(), ()] waits {
+    let Running(
+        address,
+        ready: take ready,
+        stop: take stop,
+        server: take server,
+    ) = launch(discard(), n, clock, tasks, random, group_limits(2), Normal, None)
+    result.unwrap(channel.receive(ready))
+    let mut peer = online(n, clock, address, 0)
+    let waiting = wait_request(mut peer)
+    let mut fields = get()
+    fields[3] = f(b":path", b"/refused")
+    // More requests than the peer may have open at once: each gives its slot back.
+    for _ in 0u64 .. 8 {
+        let refused = client_request(mut peer.side, fields, true)
+        let mut code: Option[u64] = None
+        while code == None {
+            turn(mut peer)
+            for ev in peer.side.events {
+                if let Cancelled(id, why) = ev {
+                    assert(id == refused)
+                    code = Some(why)
+                }
+            }
+            list.clear(mut peer.side.events)
+        }
+        assert(code == Some(h3.wire.H3_INTERNAL_ERROR))
+    }
+    raw_send(mut peer.side, waiting, b"", true)
+    response(mut peer, waiting, 200)
+    result.unwrap(channel.send(stop, At(clock, host.mono_ns(clock) + SECOND)))
+    let _ = task.join(take server)
     Ok(())
 }

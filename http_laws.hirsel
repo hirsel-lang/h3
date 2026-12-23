@@ -1172,6 +1172,176 @@ fn early_answer_keeps_the_response_and_frees_the_stream() -> Result[(), ()] {
     Ok(())
 }
 
+/// Whether QUIC reported room on `id` and then that the peer stopped it.
+fn writable_then_stopped(input: List[quic.Event], id: quic.StreamId) -> bool {
+    let mut writable = false
+    for ev in input {
+        match ev {
+            Writable(_, s) => {
+                writable = writable || s == id
+            },
+            Stopped(s: s, ..) if s == id => return writable,
+            _ => (),
+        }
+    }
+    false
+}
+
+fn finished(side: Side, id: quic.StreamId) -> bool {
+    for ev in side.events {
+        if let Finished(s) = ev {
+            if s == id {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn cancelled_with(side: Side, id: quic.StreamId) -> Option[u64] {
+    for ev in side.events {
+        if let Cancelled(s, code) = ev {
+            if s == id {
+                return Some(code)
+            }
+        }
+    }
+    None
+}
+
+/// RFC 9114 §4.1.1: stopping a stream ends that request only. bug: room for an upload and the
+/// server's early refusal of it reached the client together, so did room for a reply and the
+/// client's cancellation reach the server, and the refused write closed the connection.
+@test
+fn a_stop_that_arrives_with_room_to_write_ends_only_its_own_call() -> Result[(), ()] {
+    for client_stops in [false, true] {
+        let (c0, s0) = peers()
+        let mut client = take c0
+        let mut server = take s0
+        settle(mut client, mut server, 1)
+        connected(mut client, true)
+        connected(mut server, false)
+        let mut fields = get()
+        fields[0] = f(b":method", b"POST")
+        let other = client_request(mut client, fields, false)
+        let stopped = client_request(mut client, fields, client_stops)
+        settle(mut client, mut server, 1000000)
+        let mut body: Bytes = list.with_capacity(20000)
+        list.fill(mut body, 20000, b'b')
+        let whole = quic.payload_whole(shared.new(take body))
+        let handle = option.unwrap(client.handle)
+        let mut part: Bytes = list.with_capacity(8192)
+        let mut input: List[quic.Event] = list.new()
+        if client_stops {
+            answer(mut server, stopped, 200, list.new(), false)
+            send_body(mut server, stopped, take whole, false)
+            settle(mut client, mut server, 2000000)
+            assert(read_body(mut client, stopped, mut part) > 0)
+            assert(carry(mut client, mut server, CLIENT, 3000000, mut input) > 0)
+            result.unwrap(quic.stop(mut client.q, handle, stopped, wire.H3_REQUEST_CANCELLED))
+            assert(carry(mut client, mut server, CLIENT, 3000000, mut input) > 0)
+            assert(writable_then_stopped(input, stopped))
+            if let Some(mut conn) = server.h {
+                result.unwrap(h3.receive(mut conn, mut server.q, input, mut server.events))
+            }
+            assert(option.is_some(cancelled_with(server, stopped)))
+        } else {
+            send_body(mut client, stopped, take whole, true)
+            settle(mut client, mut server, 2000000)
+            assert(read_body(mut server, stopped, mut part) > 0)
+            assert(carry(mut server, mut client, SERVER, 3000000, mut input) > 0)
+            answer(mut server, stopped, 503, list.new(), true)
+            release_slot(mut server, stopped)
+            assert(carry(mut server, mut client, SERVER, 3000000, mut input) > 0)
+            assert(writable_then_stopped(input, stopped))
+            if let Some(mut conn) = client.h {
+                result.unwrap(h3.receive(mut conn, mut client.q, input, mut client.events))
+            }
+            settle(mut client, mut server, 4000000)
+            assert(finished(client, stopped))
+        }
+        send_body(mut client, other, quic.payload_whole(shared.new(b"rest")), true)
+        settle(mut client, mut server, 5000000)
+        list.clear(mut part)
+        assert(read_body(mut server, other, mut part) == 4)
+        answer(mut server, other, 200, list.new(), true)
+        release_slot(mut server, other)
+        settle(mut client, mut server, 6000000)
+        assert(finished(client, other))
+    }
+    Ok(())
+}
+
+/// A handler can write between QUIC taking a stop and h3 hearing of it. That is no failure of
+/// the caller's: the bytes go nowhere and Cancelled follows.
+@test
+fn writes_that_cross_the_peers_stop_are_dropped_before_cancelled() -> Result[(), ()] {
+    let (c0, s0) = peers()
+    let mut client = take c0
+    let mut server = take s0
+    settle(mut client, mut server, 1)
+    connected(mut client, true)
+    connected(mut server, false)
+    let handle = option.unwrap(client.handle)
+    for (begun, now) in [(false, 1000000u64), (true, 4000000u64)] {
+        let id = client_get(mut client)
+        settle(mut client, mut server, now)
+        if begun {
+            answer(mut server, id, 200, list.new(), false)
+        }
+        result.unwrap(quic.stop(mut client.q, handle, id, wire.H3_REQUEST_CANCELLED))
+        let mut input: List[quic.Event] = list.new()
+        assert(carry(mut client, mut server, CLIENT, now + 1000000, mut input) > 0)
+        if !begun {
+            answer(mut server, id, 200, list_f1(f(b"x-late", b"reply")), false)
+        }
+        send_body(mut server, id, quic.payload_whole(shared.new(b"late")), true)
+        if let Some(mut conn) = server.h {
+            result.unwrap(h3.receive(mut conn, mut server.q, input, mut server.events))
+        }
+        assert(cancelled_with(server, id) == Some(wire.H3_REQUEST_CANCELLED))
+        release_slot(mut server, id)
+        settle(mut client, mut server, now + 2000000)
+    }
+    Ok(())
+}
+
+/// One reply that waits for the peer's window can fill the queue. The next one is refused, and
+/// both calls still finish. bug: its table insertions had no room, which closed the connection.
+@test
+fn a_full_reply_queue_refuses_one_reply_and_keeps_the_connection() -> Result[(), ()] {
+    let mut tuning = transport()
+    tuning.initial_max_stream_data = 1024
+    let (c0, s0) = peers_with_transport(take tuning)
+    let mut client = take c0
+    let mut server = take s0
+    settle(mut client, mut server, 1)
+    connected(mut client, true)
+    let mut limits = h3.defaults()
+    limits.queued_prefix_bytes = 17000
+    connected_with_limits(mut server, false, limits)
+    let first = client_get(mut client)
+    let second = client_get(mut client)
+    settle(mut client, mut server, 1000000)
+    // The Huffman code for '~' is longer than eight bits, so these go as they are.
+    let mut long: Bytes = list.with_capacity(16000)
+    list.fill(mut long, 16000, b'~')
+    let mut short: Bytes = list.with_capacity(3500)
+    list.fill(mut short, 3500, b'~')
+    answer(mut server, first, 200, list_f1(f(b"x-padding", long)), true)
+    if let Some(mut conn) = server.h {
+        let fields = list_f1(f(b"x-table", short))
+        let Error(Capacity) = h3.respond(mut conn, mut server.q, second, 200, fields, true) else {
+            fail("the second reply had room")
+        }
+    }
+    settle(mut client, mut server, 2000000)
+    answer(mut server, second, 200, list_f1(f(b"x-table", short)), true)
+    settle(mut client, mut server, 3000000)
+    assert(finished(client, first) && finished(client, second))
+    Ok(())
+}
+
 /// RFC 9114 §5.2: requests below the GOAWAY cutoff complete; requests at or above it are refused
 /// as retriable (H3_REQUEST_REJECTED), even if the stream opened before finish_shutdown.
 @test
