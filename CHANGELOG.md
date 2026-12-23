@@ -1,5 +1,15 @@
 # Changelog
 
+## h3 2.0.6 and h3_server 1.0.8
+
+A stop, a reset or a full queue on one request now ends only that request. Before, some of these closed the whole connection.
+
+- When the peer stops a stream while a write is ready for it, the write is dropped and `Cancelled` follows. The connection used to close with `H3_INTERNAL_ERROR`. This affected a server that answers an upload early and a client that stops reading a reply.
+- A full QPACK encoder queue gives `Error(Capacity)` for that write. The connection used to close with `H3_EXCESSIVE_LOAD`.
+- QPACK decoder instructions that do not fit yet stay queued and go out later.
+- `h3_server`: an error from the handler for a request's event resets that request with `H3_INTERNAL_ERROR`. An error for `Goaway` still closes the connection.
+- Use QUIC 1.9.43.
+
 ## h3 2.0.5 and h3_server 1.0.7
 
 The tests compare the QPACK static table with RFC 9204 Appendix A, and CI runs the client and
