@@ -7,6 +7,14 @@ pkg_v1.Package(
     sources: [("headers.hirsel", "main")],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
-        ("h3", Path(package: "hirsel.ai/h3", major: 1, path: "../h3", authority: [])),
+        (
+            "h3",
+            Path(
+                package: "hirsel.ai/h3",
+                major: 1,
+                path: "..",
+                authority: [Net, Clock, Random, Secret],
+            ),
+        ),
     ],
 )

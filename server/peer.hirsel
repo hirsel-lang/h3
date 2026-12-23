@@ -1,0 +1,150 @@
+type Side {
+    q: quic.Endpoint,
+    h: Option[h3.Connection],
+    handle: Option[quic.ConnectionHandle],
+    raw: List[quic.Event],
+    events: List[h3.Event]
+}
+
+fn init_side(take q: quic.Endpoint) -> Side {
+    Side(q: take q, h: None, handle: None, raw: list.new(), events: list.new())
+}
+
+fn config() -> quic.EndpointConfig {
+    quic.EndpointConfig(
+        member: 0,
+        members: 1,
+        cid: quic.cid_defaults(),
+        max_mtu: 1200,
+        retry: quic.retry_defaults(Never),
+        ack: quic.ack_defaults(),
+        path: quic.path_defaults(),
+        reset_key: result.unwrap(secret.seal(b"h3 law reset", "mac")),
+        token_key: result.unwrap(secret.seal(b"h3 law token", "kdf")),
+        limits: quic.EndpointLimits(connections: 1, unvalidated: 1, datagram_bytes: 0),
+    )
+}
+
+fn transport() -> quic.TransportConfig {
+    let mut alpn: List[String] = list.with_capacity(1)
+    list.push(mut alpn, "h3")
+    quic.TransportConfig(
+        max_idle_ms: 5000,
+        initial_max_data: 65536,
+        initial_max_stream_data: 8192,
+        max_streams_bidi: 4,
+        max_streams_uni: 4,
+        max_datagram_frame: 0,
+        send_bytes: 65536,
+        flow: quic.flow_defaults(),
+        alpn: take alpn,
+        client_pins: None,
+    )
+}
+
+// P-256 certificate for the scalar 3, with its SHA-256 pin.
+fn cert_old() -> Bytes {
+    from_hex(
+        b"308201043081aba003020102020101300a06082a8648ce3d040302300c310a300806035504030c0171301e170d3236313132363030303030305a170d3236313132373030303030305a300c310a300806035504030c01713059301306072a8648ce3d020106082a8648ce3d030107034200045ecbe4d1a6330a44c8f7ef951d4bf165e6c6b721efada985fb41661bc6e7fd6c8734640c4998ff7e374b06ce1a64a2ecd82ab036384fb83d9a79b127a27d5032300a06082a8648ce3d040302034800304502203ae1fbb72d234a6ce188c8693380ed8526f5b7fc48e3a19f12b3eefc486199a50221009a76d6d74202fdfd262bc39acea04d8d6a9924558f8e0672fbdf1e7bcfc0a537",
+    )
+}
+
+fn old_digest() -> Inline[u8, 32] {
+    [
+        22,
+        152,
+        95,
+        217,
+        108,
+        32,
+        99,
+        25,
+        28,
+        177,
+        201,
+        36,
+        198,
+        124,
+        23,
+        187,
+        129,
+        43,
+        78,
+        68,
+        81,
+        35,
+        158,
+        172,
+        159,
+        56,
+        49,
+        60,
+        242,
+        53,
+        214,
+        166,
+    ]
+}
+
+fn from_hex(text: Bytes) -> Bytes {
+    let mut out: Bytes = list.with_capacity(list.len(text) / 2)
+    assert(std.hex.decode(mut out, text))
+    take out
+}
+
+fn identity() -> quic.handshake.Identity {
+    let mut scalar: Bytes = list.with_capacity(32)
+    for _ in 0u64 .. 31 {
+        list.push(mut scalar, 0)
+    }
+    list.push(mut scalar, 3)
+    let mut point: Bytes = list.with_capacity(65)
+    let signing = result
+        .unwrap(secret.sign_key(
+        P256,
+        provide.random_tape(take scalar),
+        "tls_serve sign(p256)",
+        mut point,
+    ))
+    let key = result.unwrap(secret.narrow(signing, "tls_serve"))
+    let mut chain: List[Bytes] = list.with_capacity(1)
+    list.push(mut chain, cert_old())
+    let id: quic.handshake.Identity = Identity(chain: take chain, key: take key, alg: P256)
+    take id
+}
+
+fn connected(mut side: Side) {
+    let handle = option.unwrap(side.handle)
+    side.h = Some(result.unwrap(h3.start(mut side.q, handle, true, h3.defaults())))
+}
+
+fn f(name: Bytes, value: Bytes) -> h3.qpack.Field {
+    h3.qpack.Field(name: clone(name), value: clone(value))
+}
+
+fn get() -> List[h3.qpack.Field] {
+    let mut out: List[h3.qpack.Field] = list.with_capacity(4)
+    list.push(mut out, f(b":method", b"GET"))
+    list.push(mut out, f(b":scheme", b"https"))
+    list.push(mut out, f(b":authority", b"example.test"))
+    list.push(mut out, f(b":path", b"/"))
+    take out
+}
+
+fn client_request(mut side: Side, fields: List[h3.qpack.Field], fin: bool) -> quic.StreamId {
+    if let Some(mut conn) = side.h {
+        return result.unwrap(h3.request(mut conn, mut side.q, fields, fin))
+    }
+    fail("missing client")
+}
+
+fn client_get(mut side: Side) -> quic.StreamId {
+    client_request(mut side, get(), true)
+}
+
+fn raw_send(mut side: Side, id: quic.StreamId, data: Bytes, fin: bool) {
+    assert(
+        result.unwrap(quic.write(mut side.q, option.unwrap(side.handle), id, data, fin))
+            == list.len(data),
+    )
+}

@@ -179,7 +179,8 @@ fn forget_prefix(mut h: Connection, id: quic.StreamId) noalloc {
     }
 }
 
-fn valid_limits(limits: Limits) -> bool noalloc {
+/// Whether start accepts these limits.
+pub fn limits_fit(limits: Limits) -> bool noalloc {
     limits.qpack_max_table_capacity <= limits.qpack_table_cap
         && limits.settings_bytes != 0
         && limits.encoded_headers_bytes != 0
@@ -194,7 +195,7 @@ pub fn start(
     limits: Limits,
 ) -> Result[Connection, Error] {
     let capacity = u32_size(limits.qpack_max_table_capacity)
-    if !valid_limits(limits) {
+    if !limits_fit(limits) {
         return Error(Configuration)
     }
     let blocked = u32_size(limits.qpack_blocked_streams)
@@ -1277,6 +1278,13 @@ pub fn begin_shutdown(mut h: Connection, mut e: quic.Endpoint) -> Result[(), Err
     send_prefix(mut h, mut e, ctrl_stream, wire.goaway(first), false)?
     h.local_goaway = Some(first)
     Ok(())
+}
+
+/// Whether the peer has acknowledged everything sent on the control stream. After
+/// begin_shutdown this means the first GOAWAY arrived and finish_shutdown may follow
+/// (RFC 9114 section 5.2).
+pub fn goaway_acknowledged(h: Connection, e: quic.Endpoint) -> bool {
+    !has_prefix(h, h.local[0]) && quic.stream_held(e, h.handle, h.local[0]) == 0
 }
 
 /// Refuse streams beyond the highest request admitted so far and drain accepted exchanges.

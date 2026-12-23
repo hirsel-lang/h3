@@ -16,7 +16,7 @@ pub type Control: send {
 
 pub type Options {
     transport: quic.TransportConfig,
-    http: Limits,
+    http: h3.Limits,
     retry: quic.Retry,
     ack: quic.AckPolicy,
     path: quic.PathPolicy,
@@ -27,7 +27,7 @@ pub type Options {
 pub fn options(take transport: quic.TransportConfig) -> Options {
     Options(
         transport: take transport,
-        http: defaults(),
+        http: h3.defaults(),
         retry: quic.retry_defaults(Never),
         ack: quic.ack_defaults(),
         path: quic.path_defaults(),
@@ -159,10 +159,10 @@ type Launch[X: cross, S]: cross {
     handler: fn(
         mut S,
         quic.ConnectionHandle,
-        mut Connection,
+        mut h3.Connection,
         mut quic.Endpoint,
-        Event,
-    ) -> Result[(), Error] waits
+        h3.Event,
+    ) -> Result[(), h3.Error] waits
 }
 
 type Watch: send {
@@ -340,10 +340,10 @@ pub fn serve[X: cross, S](
     handler: fn(
         mut S,
         quic.ConnectionHandle,
-        mut Connection,
+        mut h3.Connection,
         mut quic.Endpoint,
-        Event,
-    ) -> Result[(), Error] waits,
+        h3.Event,
+    ) -> Result[(), h3.Error] waits,
 ) -> Result[(), ServerError] waits {
     let Group(limits, sockets: take sockets, ..) = take group
     if list.len(seeds) != limits.units {
@@ -414,7 +414,8 @@ pub fn serve[X: cross, S](
 }
 
 type Session {
-    h: Connection,
+    c: quic.ConnectionHandle,
+    h: h3.Connection,
     final_sent: bool
 }
 
@@ -425,9 +426,9 @@ type Sessions {
 
 fn forget(mut sessions: Sessions, at: u64) {
     let removed = list.swap_remove(mut sessions.live, at)
-    let _ = map.remove(mut sessions.slots, removed.h.handle)
+    let _ = map.remove(mut sessions.slots, removed.c)
     if at < list.len(sessions.live) {
-        map.insert(mut sessions.slots, sessions.live[at].h.handle, at)
+        map.insert(mut sessions.slots, sessions.live[at].c, at)
     }
 }
 
@@ -450,34 +451,34 @@ fn owner(event: quic.Event) -> quic.ConnectionHandle {
 fn dispatch[S](
     mut sessions: Sessions,
     mut e: quic.Endpoint,
-    http: Limits,
+    http: h3.Limits,
     draining: bool,
     cap: u64,
     input: List[quic.Event],
-    mut out: List[Event],
+    mut out: List[h3.Event],
     mut state: S,
     mut member: Lifetime,
     handler: fn(
         mut S,
         quic.ConnectionHandle,
-        mut Connection,
+        mut h3.Connection,
         mut quic.Endpoint,
-        Event,
-    ) -> Result[(), Error] waits,
+        h3.Event,
+    ) -> Result[(), h3.Error] waits,
 ) waits {
     for i in 0u64 .. list.len(input) {
         let c = owner(input[i])
         if let Connected(alpn: alpn, ..) = input[i] {
             if draining || alpn != "h3" || list.len(sessions.live) >= cap {
-                quic.close(mut e, c, wire.H3_EXCESSIVE_LOAD, b"")
+                quic.close(mut e, c, h3.wire.H3_EXCESSIVE_LOAD, b"")
                 continue
             }
-            let Ok(take h) = start(mut e, c, false, http) else {
-                quic.close(mut e, c, wire.H3_INTERNAL_ERROR, b"")
+            let Ok(take h) = h3.start(mut e, c, false, http) else {
+                quic.close(mut e, c, h3.wire.H3_INTERNAL_ERROR, b"")
                 continue
             }
             map.insert(mut sessions.slots, c, list.len(sessions.live))
-            list.push(mut sessions.live, Session(h: take h, final_sent: false))
+            list.push(mut sessions.live, Session(c, h: take h, final_sent: false))
             continue
         }
         let Some(at) = option.copied(map.get(sessions.slots, c)) else {
@@ -486,7 +487,7 @@ fn dispatch[S](
         list.clear(mut out)
         if let Error(
             _,
-        ) = receive(mut sessions.live[at].h, mut e, list.slice(input, i, i + 1), mut out) {
+        ) = h3.receive(mut sessions.live[at].h, mut e, list.slice(input, i, i + 1), mut out) {
             forget(mut sessions, at)
             continue
         }
@@ -499,7 +500,7 @@ fn dispatch[S](
             let outcome = handler(mut state, c, mut sessions.live[at].h, mut e, event)
             member.in_handler = false
             if let Error(_) = outcome {
-                quic.close(mut e, c, wire.H3_INTERNAL_ERROR, b"")
+                quic.close(mut e, c, h3.wire.H3_INTERNAL_ERROR, b"")
                 ended = true
                 break
             }
@@ -510,26 +511,23 @@ fn dispatch[S](
     }
 }
 
-/// A queued prefix has not yet entered QUIC. Both queues must be clear before
-/// the first GOAWAY is known to have reached the peer (RFC 9114 section 5.2).
 fn advance_shutdown(mut sessions: Sessions, mut e: quic.Endpoint) {
     let mut at = 0u64
     while at < list.len(sessions.live) {
-        let c = sessions.live[at].h.handle
-        let control = sessions.live[at].h.local[0]
-        if has_prefix(sessions.live[at].h, control) || quic.stream_held(e, c, control) != 0 {
+        let c = sessions.live[at].c
+        if !h3.goaway_acknowledged(sessions.live[at].h, e) {
             at += 1
             continue
         }
         if !sessions.live[at].final_sent {
-            if let Error(_) = finish_shutdown(mut sessions.live[at].h, mut e) {
-                quic.close(mut e, c, wire.H3_INTERNAL_ERROR, b"")
+            if let Error(_) = h3.finish_shutdown(mut sessions.live[at].h, mut e) {
+                quic.close(mut e, c, h3.wire.H3_INTERNAL_ERROR, b"")
                 forget(mut sessions, at)
                 continue
             }
             sessions.live[at].final_sent = true
-        } else if quiescent(sessions.live[at].h) && !quic.unacknowledged(e, c) {
-            quic.close(mut e, c, wire.H3_NO_ERROR, b"")
+        } else if h3.quiescent(sessions.live[at].h) && !quic.unacknowledged(e, c) {
+            quic.close(mut e, c, h3.wire.H3_NO_ERROR, b"")
             forget(mut sessions, at)
             continue
         }
@@ -560,7 +558,7 @@ fn run_member[X: cross, S](take launch: Launch[X, S]) -> Outcome waits {
         || transport.alpn[0] != "h3"
         || transport.max_streams_uni < 3
         || max_mtu > 1536
-        || !valid_limits(http) {
+        || !h3.limits_fit(http) {
         return Lost
     }
     let Generation(
@@ -604,7 +602,7 @@ fn run_member[X: cross, S](take launch: Launch[X, S]) -> Outcome waits {
     let mut state = take local
     let mut sessions = Sessions(live: list.new(), slots: map.new())
     let mut input: List[quic.Event] = list.new()
-    let mut out: List[Event] = list.new()
+    let mut out: List[h3.Event] = list.new()
     let pair: Result[(Client[Command], Inbox[Command]), Capacity] = conn.new(2, bytes 0)
     let Ok((take tx, take rx)) = take pair else {
         return Lost
@@ -629,7 +627,7 @@ fn run_member[X: cross, S](take launch: Launch[X, S]) -> Outcome waits {
             }
             for i in 0u64 .. list.len(sessions.live) {
                 // drive can retire the handle before dispatch delivers its pending Closed.
-                match begin_shutdown(mut sessions.live[i].h, mut e) {
+                match h3.begin_shutdown(mut sessions.live[i].h, mut e) {
                     Ok(()) | Error(Transport(UnknownConnection)) => (),
                     Error(_) => return Lost,
                 }

@@ -1,7 +1,7 @@
 const SECOND: u64 = 1000000000
 
-fn group_limits(units: u64) -> h3.ServerLimits {
-    h3.ServerLimits(
+fn group_limits(units: u64) -> h3_server.ServerLimits {
+    h3_server.ServerLimits(
         units,
         unit_bytes: 8388608,
         connections_per_unit: 1,
@@ -24,7 +24,7 @@ type Local {
     exhaust: bool
 }
 
-fn make_member(take seed: Seed, index: u64) -> Option[(h3.Options, Local)] waits {
+fn make_member(take seed: Seed, index: u64) -> Option[(h3_server.Options, Local)] waits {
     assert(seed.expected == index)
     let mut t = transport()
     let mut lose = false
@@ -48,7 +48,7 @@ fn make_member(take seed: Seed, index: u64) -> Option[(h3.Options, Local)] waits
             result.unwrap(conn.receive(rx))
         },
     }
-    Some((h3.options(take t), Local(index, lose, exhaust)))
+    Some((h3_server.options(take t), Local(index, lose, exhaust)))
 }
 
 fn answer_request(
@@ -68,7 +68,7 @@ fn answer_request(
                 fail("handler terminated")
             }
             if r.path == Some(b"/close") {
-                quic.close(mut e, c, wire.H3_NO_ERROR, b"")
+                quic.close(mut e, c, h3.wire.H3_NO_ERROR, b"")
                 return Ok(())
             }
             if r.path == Some(b"/wait") {
@@ -86,16 +86,16 @@ fn answer_request(
 }
 
 type Job: send {
-    group: h3.Group,
+    group: h3_server.Group,
     err: Stderr,
     clock: Clock,
     tasks: Tasks,
     random: Random,
-    control: h3.Control,
+    control: h3_server.Control,
     seeds: List[Seed]
 }
 
-fn run_group(take job: Job) -> Result[(), h3.ServerError] waits {
+fn run_group(take job: Job) -> Result[(), h3_server.ServerError] waits {
     let Job(
         group: take group,
         err,
@@ -105,7 +105,7 @@ fn run_group(take job: Job) -> Result[(), h3.ServerError] waits {
         control: take control,
         seeds: take seeds,
     ) = take job
-    h3.serve(
+    h3_server.serve(
         take group,
         clock,
         tasks,
@@ -123,7 +123,7 @@ type Running {
     address: Addr,
     ready: Receiver[()],
     stop: Sender[Until],
-    server: Task[Result[(), h3.ServerError]]
+    server: Task[Result[(), h3_server.ServerError]]
 }
 
 fn discard() -> Stderr {
@@ -137,15 +137,15 @@ fn launch(
     clock: Clock,
     tasks: Tasks,
     random: Random,
-    limits: h3.ServerLimits,
+    limits: h3_server.ServerLimits,
     take last: Action,
     take placement: Option[Cores],
 ) -> Running waits {
-    let group = result.unwrap(h3.bind(n, std.net.localhost(0), limits))
-    let address = h3.local_addr(group)
+    let group = result.unwrap(h3_server.bind(n, std.net.localhost(0), limits))
+    let address = h3_server.local_addr(group)
     let (take ready, take started): (Sender[()], Receiver[()]) = channel.new(1)
     let (take shutdown, take stop): (Sender[Until], Receiver[Until]) = channel.new(1)
-    let control = h3.Control(cores: take placement, ready: take ready, stop: take stop)
+    let control = h3_server.Control(cores: take placement, ready: take ready, stop: take stop)
     let mut seeds: List[Seed] = list.with_capacity(limits.units)
     for i in 0u64 .. (limits.units - 1) {
         list.push(mut seeds, Seed(expected: i, action: Normal))
@@ -166,8 +166,8 @@ fn launch(
 
 fn reclaim(take target: (Net, Addr)) -> bool waits {
     let (n, address) = target
-    match h3.bind(n, address, group_limits(2)) {
-        Ok(take group) => h3.local_addr(group) == address,
+    match h3_server.bind(n, address, group_limits(2)) {
+        Ok(take group) => h3_server.local_addr(group) == address,
         Error(Network(InUse)) => false,
         Error(_) => fail("unexpected bind refusal after shutdown"),
     }
@@ -186,7 +186,7 @@ fn rebind(n: Net, tasks: Tasks, clock: Clock, address: Addr) waits {
 }
 
 @test
-fn server_waits_for_last_factory(
+fn waits_for_last_factory(
     n: Net,
     clock: Clock,
     tasks: Tasks,
@@ -218,7 +218,7 @@ fn server_waits_for_last_factory(
 }
 
 @test
-fn server_rolls_back_partial_group(
+fn rolls_back_partial_group(
     reserved: Cores,
     n: Net,
     clock: Clock,
@@ -345,7 +345,7 @@ fn turn(mut peer: Peer) waits {
         }
     }
     if peer.side.handle != None && option.is_none(peer.side.h) {
-        connected(mut peer.side, true)
+        connected(mut peer.side)
     }
     if let Some(mut h) = peer.side.h {
         result.unwrap(h3.receive(mut h, mut peer.side.q, peer.side.raw, mut peer.side.events))
@@ -400,13 +400,17 @@ fn finish_peer(mut peer: Peer, cutoff: u64) waits {
         turn(mut peer)
         for event in peer.side.raw {
             if let Closed(_, Application(code: code)) = event {
-                assert(code == wire.H3_NO_ERROR)
+                assert(code == h3.wire.H3_NO_ERROR)
                 for ev in peer.side.events {
                     if let Goaway(n) = ev {
                         list.push(mut goaways, n)
                     }
                 }
-                assert(goaways == list_u2(0x3ffffffffffffffcu64, cutoff))
+                assert(
+                    list.len(goaways) == 2
+                        && goaways[0] == 0x3ffffffffffffffcu64
+                        && goaways[1] == cutoff,
+                )
                 return
             }
         }
@@ -414,7 +418,7 @@ fn finish_peer(mut peer: Peer, cutoff: u64) waits {
 }
 
 @test
-fn server_wakes_for_an_unacked_reply_and_an_idle_sibling(
+fn wakes_for_an_unacked_reply_and_an_idle_sibling(
     n: Net,
     clock: Clock,
     tasks: Tasks,
@@ -466,7 +470,7 @@ fn server_wakes_for_an_unacked_reply_and_an_idle_sibling(
 }
 
 @test
-fn server_wakes_parked_members_for_packets_connections_and_shutdown(
+fn wakes_parked_members_for_packets_connections_and_shutdown(
     n: Net,
     clock: Clock,
     tasks: Tasks,
@@ -526,7 +530,7 @@ fn server_wakes_parked_members_for_packets_connections_and_shutdown(
 }
 
 @test
-fn server_keeps_the_owner_when_full(
+fn keeps_the_owner_when_full(
     n: Net,
     clock: Clock,
     tasks: Tasks,
@@ -565,7 +569,7 @@ fn server_keeps_the_owner_when_full(
 }
 
 @test
-fn server_drains_after_quic_retires_a_handle(
+fn drains_after_quic_retires_a_handle(
     n: Net,
     clock: Clock,
     tasks: Tasks,
@@ -590,7 +594,7 @@ fn server_drains_after_quic_retires_a_handle(
         turn(mut gone)
         for event in gone.side.raw {
             if let Closed(_, Application(code: code)) = event {
-                assert(code == wire.H3_NO_ERROR)
+                assert(code == h3.wire.H3_NO_ERROR)
                 closed = true
             }
         }
@@ -603,7 +607,7 @@ fn server_drains_after_quic_retires_a_handle(
 }
 
 @test
-fn server_drains_an_accepted_request_after_both_goaways(
+fn drains_an_accepted_request_after_both_goaways(
     n: Net,
     clock: Clock,
     tasks: Tasks,
@@ -648,7 +652,7 @@ fn server_drains_an_accepted_request_after_both_goaways(
 }
 
 @test
-fn server_handler_failure_reports_only_kind_site_and_budget(
+fn handler_failure_reports_only_kind_site_and_budget(
     n: Net,
     clock: Clock,
     tasks: Tasks,
@@ -700,7 +704,7 @@ fn server_handler_failure_reports_only_kind_site_and_budget(
 }
 
 @test
-fn server_lost_member_drains_its_sibling(
+fn lost_member_drains_its_sibling(
     n: Net,
     clock: Clock,
     tasks: Tasks,
@@ -728,7 +732,7 @@ fn server_lost_member_drains_its_sibling(
 }
 
 @test
-fn server_deadlines_reclaim_stalled_exchanges(
+fn deadlines_reclaim_stalled_exchanges(
     n: Net,
     clock: Clock,
     tasks: Tasks,
@@ -779,7 +783,7 @@ fn server_deadlines_reclaim_stalled_exchanges(
 }
 
 @test
-fn server_startup_deadline_cancels_the_factory(
+fn startup_deadline_cancels_the_factory(
     n: Net,
     clock: Clock,
     tasks: Tasks,
@@ -812,17 +816,17 @@ fn server_startup_deadline_cancels_the_factory(
 }
 
 @test
-fn server_refuses_a_mismatched_signer_before_ready(
+fn refuses_a_mismatched_signer_before_ready(
     n: Net,
     clock: Clock,
     tasks: Tasks,
     random: Random,
 ) -> Result[(), ()] waits {
-    let group = result.unwrap(h3.bind(n, std.net.localhost(0), group_limits(2)))
-    let address = h3.local_addr(group)
+    let group = result.unwrap(h3_server.bind(n, std.net.localhost(0), group_limits(2)))
+    let address = h3_server.local_addr(group)
     let (take ready, take started): (Sender[()], Receiver[()]) = channel.new(1)
     let (take shutdown, take stop): (Sender[Until], Receiver[Until]) = channel.new(1)
-    let control = h3.Control(cores: None, ready: take ready, stop: take stop)
+    let control = h3_server.Control(cores: None, ready: take ready, stop: take stop)
     let mut seeds: List[Seed] = list.with_capacity(2)
     for i in 0u64 .. 2 {
         list.push(mut seeds, Seed(expected: i, action: Normal))
@@ -836,7 +840,7 @@ fn server_refuses_a_mismatched_signer_before_ready(
     result.unwrap(channel.send(shutdown, Never))
     let Error(
         Identity,
-    ) = h3.serve(
+    ) = h3_server.serve(
         take group,
         clock,
         tasks,

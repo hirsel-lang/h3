@@ -1,0 +1,229 @@
+const DEADLINE_NS: u64 = 10000000000
+
+const ROUND_NS: u64 = 1000000
+
+type Side {
+    q: quic.Endpoint,
+    socket: UdpSocket,
+    client: bool,
+    c: Option[quic.ConnectionHandle],
+    h: Option[h3.Connection],
+    events: List[quic.Event],
+    out: List[h3.Event],
+    closed: bool
+}
+
+fn sealed(random: Random, policy: String) -> Secret[Bytes] {
+    let mut raw: Bytes = list.with_capacity(32)
+    host.random(random, mut raw)
+    result.unwrap(secret.seal(take raw, policy))
+}
+
+fn config(random: Random) -> quic.EndpointConfig {
+    quic.EndpointConfig(
+        member: 0,
+        members: 1,
+        cid: quic.cid_defaults(),
+        max_mtu: 1200,
+        retry: quic.retry_defaults(Never),
+        ack: quic.ack_defaults(),
+        path: quic.path_defaults(),
+        reset_key: sealed(random, "mac"),
+        token_key: sealed(random, "kdf"),
+        limits: quic.EndpointLimits(connections: 1, unvalidated: 1, datagram_bytes: 0),
+    )
+}
+
+fn transport() -> quic.TransportConfig {
+    let mut alpn: List[String] = list.with_capacity(1)
+    list.push(mut alpn, "h3")
+    quic.TransportConfig(
+        max_idle_ms: 5000,
+        initial_max_data: 65536,
+        initial_max_stream_data: 16384,
+        max_streams_bidi: 4,
+        max_streams_uni: 3,
+        max_datagram_frame: 0,
+        send_bytes: 65536,
+        flow: quic.flow_defaults(),
+        alpn: take alpn,
+        client_pins: None,
+    )
+}
+
+fn identity(random: Random) -> (quic.handshake.Identity, quic.handshake.Pin) {
+    let mut point: Bytes = list.with_capacity(65)
+    let key = result.unwrap(secret.sign_key(P256, random, "tls_serve sign(p256)", mut point))
+    let start = option.unwrap(std.time.from_unix(1704067200, 0))
+    let end = option.unwrap(std.time.from_unix(2524608000, 0))
+    let mut der: Bytes = list.new()
+    result
+        .unwrap(std.x509_build.self_signed_p256(
+        mut der,
+        key,
+        random,
+        point,
+        1,
+        "localhost",
+        start,
+        end,
+    ))
+    let pin: quic.handshake.Pin = Cert(std.sha256.hash(der))
+    let mut chain: List[Bytes] = list.with_capacity(1)
+    list.push(mut chain, take der)
+    let serving = result.unwrap(secret.narrow(key, "tls_serve"))
+    (quic.handshake.Identity(chain: take chain, key: take serving, alg: P256), pin)
+}
+
+fn socket_options() -> UdpOptions {
+    UdpOptions(
+        slots: 32,
+        slot_bytes: 1536,
+        recv_bytes: 0,
+        send_bytes: 0,
+        busy_poll_us: 0,
+        stamps: None,
+    )
+}
+
+fn side(take q: quic.Endpoint, take socket: UdpSocket, client: bool) -> Side {
+    Side(
+        q: take q,
+        socket: take socket,
+        client,
+        c: None,
+        h: None,
+        events: list.new(),
+        out: list.new(),
+        closed: false,
+    )
+}
+
+fn turn(mut s: Side, clock: Clock) -> Result[(), h3.Error] waits {
+    list.clear(mut s.events)
+    list.clear(mut s.out)
+    let wake = host.mono_ns(clock) + ROUND_NS
+    result.unwrap(quic.drive(mut s.q, clock, mut s.socket, mut s.events, wake))
+    for event in s.events {
+        match event {
+            Connected(c: c, ..) => {
+                s.c = Some(c)
+                s.h = Some(h3.start(mut s.q, c, s.client, h3.defaults())?)
+            },
+            Closed(..) => {
+                s.closed = true
+            },
+            _ => (),
+        }
+    }
+    if let Some(mut h) = s.h {
+        h3.receive(mut h, mut s.q, s.events, mut s.out) ?=> |_| Message
+    }
+    Ok(())
+}
+
+fn field(name: Bytes, value: Bytes) -> h3.qpack.Field {
+    h3.qpack.Field(name: clone(name), value: clone(value))
+}
+
+/// Serve one HTTP/3 connection on loopback and return the status and body its client read.
+/// The server then drains the connection with both GOAWAYs.
+pub fn exchange(n: Net, clock: Clock, random: Random) -> Result[(u16, Bytes), h3.Error] waits {
+    let (
+        take socket,
+        address,
+    ) = result.unwrap(host.udp_bind(n, std.net.localhost(0), socket_options()))
+    let (take id, pin) = identity(random)
+    let mut profiles: List[quic.ListenerProfile] = list.with_capacity(1)
+    list.push(mut profiles, quic.ListenerProfile(identity: Some(take id), transport: transport()))
+    let listening = quic.endpoint(random, config(random), take profiles) ?=> |e| Transport(e)
+    let mut server = side(take listening, take socket, false)
+    let dialing = quic.endpoint(random, config(random), list.new()) ?=> |e| Transport(e)
+    let from = result.unwrap(host.udp_open(n, false, socket_options()))
+    let mut client = side(take dialing, take from, true)
+    let mut pins: List[quic.handshake.Pin] = list.with_capacity(1)
+    list.push(mut pins, pin)
+    let _ = quic.connect(
+        mut client.q,
+        host.mono_ns(clock),
+        address,
+        "localhost",
+        take pins,
+        None,
+        transport(),
+    )
+        ?=> |e| Transport(e)
+    let until = host.mono_ns(clock) + DEADLINE_NS
+    let mut asked = false
+    let mut first_goaway = false
+    let mut last_goaway = false
+    let mut status = 0u16
+    let mut body: Bytes = list.with_capacity(64)
+    while !client.closed {
+        if host.mono_ns(clock) >= until {
+            fail("the exchange did not finish")
+        }
+        turn(mut client, clock)?
+        turn(mut server, clock)?
+        if let Some(mut h) = client.h {
+            if !asked {
+                let mut fields: List[h3.qpack.Field] = list.with_capacity(4)
+                list.push(mut fields, field(b":method", b"GET"))
+                list.push(mut fields, field(b":scheme", b"https"))
+                list.push(mut fields, field(b":authority", b"localhost"))
+                list.push(mut fields, field(b":path", b"/"))
+                let _ = h3.request(mut h, mut client.q, fields, true)?
+                asked = true
+            }
+            let mut more: List[h3.Event] = list.new()
+            for event in client.out {
+                match event {
+                    Responded(_, head) => {
+                        status = head.status
+                    },
+                    Body(id, _) => {
+                        let _ = h3.read_data(mut h, mut client.q, id, mut body, mut more)
+                            ?=> |_| Message
+                    },
+                    _ => (),
+                }
+            }
+        }
+        if let Some(mut h) = server.h {
+            for event in server.out {
+                if let Finished(id) = event {
+                    h3.respond(mut h, mut server.q, id, 200, list.new(), false)?
+                    let _ = h3.send_data(
+                        mut h,
+                        mut server.q,
+                        id,
+                        quic.payload_whole(shared.new(clone(b"one connection"))),
+                        true,
+                    )?
+                    h3.release(mut h, mut server.q, id)?
+                    h3.begin_shutdown(mut h, mut server.q)?
+                    first_goaway = true
+                }
+            }
+            if first_goaway && h3.goaway_acknowledged(h, server.q) {
+                if !last_goaway {
+                    h3.finish_shutdown(mut h, mut server.q)?
+                    last_goaway = true
+                } else if h3.quiescent(h) && !server.closed {
+                    quic.close(mut server.q, option.unwrap(server.c), h3.wire.H3_NO_ERROR, b"")
+                }
+            }
+        }
+    }
+    Ok((status, take body))
+}
+
+pub fn main(n: Net, clock: Clock, random: Random) -> Result[(), Exit] waits {
+    let Ok((200, take body)) = exchange(n, clock, random) else {
+        return Error(Exit(status: 1))
+    }
+    if body != b"one connection" {
+        return Error(Exit(status: 2))
+    }
+    Ok(())
+}

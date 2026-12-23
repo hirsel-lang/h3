@@ -1,0 +1,49 @@
+pkg_v1.Package(
+    name: "hirsel.ai/h3_server",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    description: Some("HTTP/3 server groups with one bounded unit per QUIC-steered socket."),
+    topics: Some(["http3", "quic", "server", "networking"]),
+    charge: ChargeV1,
+    sources: [("server.hirsel", "h3_server")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        (
+            "h3",
+            Path(
+                package: "hirsel.ai/h3",
+                major: 1,
+                path: "..",
+                authority: [Net, Clock, Random, Secret],
+            ),
+        ),
+        (
+            "quic",
+            Published(
+                package: "hirsel.ai/quic",
+                major: 1,
+                root: "sha256:b9b2968f7377543dbf8936a863f2590c9a716f35f7a9e903efd11c4bed15fe21",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/quic",
+                    rev: "a61a1f7728587133d8ffdb6f96349971c3a6a678",
+                    reference: None,
+                    dir: None,
+                ),
+                authority: [Net, Clock, Random, Secret],
+            ),
+        ),
+    ],
+    tests: Some(Tests(
+        sources: [("peer.hirsel", "laws"), ("server_laws.hirsel", "laws")],
+        root_limit: Some(67108864),
+        grants: [
+            Tasks,
+            Clock,
+            Random,
+            Cores(2),
+            Net(UdpBind(cidr: "127.0.0.1/32", first_port: 1024, last_port: 65535)),
+            Net(UdpSend(cidr: "127.0.0.1/32", first_port: 1024, last_port: 65535)),
+        ],
+        runs: [],
+    )),
+)
