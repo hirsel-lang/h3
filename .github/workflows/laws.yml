@@ -32,6 +32,8 @@ jobs:
         server --grant Tasks --grant Cores=2 --grant Random --grant Clock --grant Net
         examples/connection --grant Random --grant Clock --grant Net
       required: |
+        hirsel.ai/h3@2/laws/a_body_reads_the_same_in_any_framing
+        hirsel.ai/h3@2/laws/a_later_frame_over_content_length_cancels_after_the_bytes_before_it
         hirsel.ai/h3@2/laws/absprio_scheduler_and_parser_match_rfc_9218
         hirsel.ai/h3@2/laws/an_upload_reset_between_frames_never_finishes
         hirsel.ai/h3@2/laws/an_indexed_field_is_judged_like_a_literal_one
@@ -80,7 +82,7 @@ jobs:
         hirsel.ai/h3_server@1/laws/wakes_for_an_unacked_reply_and_an_idle_sibling
         hirsel.ai/h3_server@1/laws/wakes_parked_members_for_packets_connections_and_shutdown
         local/h3_connection@0/laws/one_connection_is_served_without_the_server_package
-      floors: '{".": 35, "server --grant Tasks --grant Cores=2 --grant Random --grant Clock --grant Net": 12, "examples/connection --grant Random --grant Clock --grant Net": 1}'
+      floors: '{".": 37, "server --grant Tasks --grant Cores=2 --grant Random --grant Clock --grant Net": 12, "examples/connection --grant Random --grant Clock --grant Net": 1}'
 
   released-toolchain:
     uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@cb2721d8d03a49262cef300103c831ff777bc34f

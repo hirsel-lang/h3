@@ -992,6 +992,106 @@ fn body_is_reported_only_when_there_is_more_to_read() -> Result[(), ()] {
     Ok(())
 }
 
+/// Read each reported part of a body into its own `room` bytes, as a caller that waits for Body
+/// does. Returns whether the message finished.
+fn read_reported(mut side: Side, id: quic.StreamId, room: u64, mut body: Bytes) -> bool {
+    let mut at = 0u64
+    let mut finished = false
+    while at < list.len(side.events) {
+        match side.events[at] {
+            Body(..) => {
+                let mut part: Bytes = list.with_capacity(room)
+                let n = read_body(mut side, id, mut part)
+                assert(n == list.len(part))
+                list.append(mut body, part)
+            },
+            Finished(_) => {
+                finished = true
+            },
+            _ => fail("the upload did not stay a body"),
+        }
+        at += 1
+    }
+    list.clear(mut side.events)
+    finished
+}
+
+/// RFC 9114 §4.1 and §9: the body is the DATA payloads in order, however they are framed, and
+/// frames of unknown types between them are ignored. One read takes what has arrived and fits.
+@test
+fn a_body_reads_the_same_in_any_framing() -> Result[(), ()] {
+    let long: Bytes = list.filled(70, b'b')
+    let mut body = clone(b"a")
+    list.append(mut body, long)
+    list.append(mut body, b"cd")
+    let mut framed = wire.frame(wire.FRAME_DATA, b"a")
+    list.append(mut framed, wire.frame(wire.FRAME_DATA, b""))
+    list.append(mut framed, wire.frame(wire.FRAME_DATA, long))
+    list.append(mut framed, wire.frame(0x21, b"skipped"))
+    list.append(mut framed, wire.frame(wire.FRAME_DATA, b"cd"))
+    for room in [7u64, 200u64] {
+        for cut in 0u64 .. list.len(framed) + 1 {
+            let (c0, s0) = peers()
+            let mut client = take c0
+            let mut server = take s0
+            settle(mut client, mut server, 1)
+            let id = open_upload(mut client, mut server)
+            let mut got: Bytes = list.new()
+            raw_send(mut client, id, list.slice(framed, 0, cut), false)
+            settle(mut client, mut server, 2000000)
+            assert(!read_reported(mut server, id, room, mut got))
+            raw_send(mut client, id, list.slice(framed, cut, list.len(framed)), true)
+            settle(mut client, mut server, 3000000)
+            assert(read_reported(mut server, id, room, mut got))
+            assert(got == body)
+        }
+    }
+    let (c0, s0) = peers()
+    let mut client = take c0
+    let mut server = take s0
+    settle(mut client, mut server, 1)
+    let id = open_upload(mut client, mut server)
+    raw_send(mut client, id, framed, true)
+    settle(mut client, mut server, 2000000)
+    list.clear(mut server.events)
+    let mut whole: Bytes = list.with_capacity(200)
+    assert(read_body(mut server, id, mut whole) == 73)
+    let Finished(_) = server.events[0] else {
+        fail("the upload did not finish")
+    }
+    Ok(())
+}
+
+/// RFC 9114 §4.1.2: DATA past content-length is malformed. Four bytes were allowed and three
+/// came before the frame that goes over, so the caller gets those and then the cancellation.
+@test
+fn a_later_frame_over_content_length_cancels_after_the_bytes_before_it() -> Result[(), ()] {
+    let (c0, s0) = peers()
+    let mut client = take c0
+    let mut server = take s0
+    settle(mut client, mut server, 1)
+    connected(mut client, true)
+    connected(mut server, false)
+    let mut fields = get()
+    fields[0] = f(b":method", b"POST")
+    list.push(mut fields, f(b"content-length", b"4"))
+    let id = client_request(mut client, fields, false)
+    settle(mut client, mut server, 1000000)
+    let mut framed = wire.frame(wire.FRAME_DATA, b"abc")
+    list.append(mut framed, wire.frame(wire.FRAME_DATA, b"de"))
+    raw_send(mut client, id, framed, true)
+    settle(mut client, mut server, 2000000)
+    list.clear(mut server.events)
+    let mut got: Bytes = list.with_capacity(64)
+    assert(read_body(mut server, id, mut got) == 3)
+    assert(got == b"abc")
+    assert(list.len(server.events) == 1)
+    let Cancelled(_, 0x10e) = server.events[0] else {
+        fail("the upload was not cancelled as malformed")
+    }
+    Ok(())
+}
+
 /// RFC 9114 §4.1: a message whose stream is reset is not complete. bug: a reset that arrived
 /// with the bytes before it made the next read at a frame boundary report Finished.
 @test

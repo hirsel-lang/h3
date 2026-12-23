@@ -1,5 +1,11 @@
 # Changelog
 
+## h3 2.0.4 and h3_server 1.0.6
+
+- One `read_data` call goes on through every DATA frame that has arrived and fits, instead of stopping at the end of each frame. Events, limits and flow control stay the same.
+
+A server receiving bodies in 1 KiB frames uses about a quarter fewer instructions. Bodies in frames of 8 KiB and up are unchanged.
+
 ## h3 2.0.3 and h3_server 1.0.5
 
 - QPACK acknowledgments wait for the next head this side sends, so they share its packet. They go at once when 16 bytes are waiting, or with a cancellation.

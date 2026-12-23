@@ -996,8 +996,9 @@ fn handle_read(
     Ok(())
 }
 
-/// Read a DATA payload into out. events gets what follows once the frame has ended, or Body again
-/// when out filled first. If the rest has not arrived, receive reports Body when it does.
+/// Read body bytes into out, through as many DATA frames as have arrived and fit. events gets what
+/// follows the last of them, or Body again when out filled first. If the rest has not arrived,
+/// receive reports Body when it does.
 pub fn read_data(
     mut h: Connection,
     mut e: quic.Endpoint,
@@ -1011,26 +1012,43 @@ pub fn read_data(
     if let End = h.exchanges[k].phase {
         return Ok(0)
     }
-    match stream.read_data(mut h.exchanges[k].reader, mut e, h.handle, id, mut out) {
-        Ok(n) => {
-            if let Some(remaining) = h.exchanges[k].remaining {
-                h.exchanges[k].remaining = Some(remaining - n)
-            }
-            let filled = n > 0 && list.len(out) == list.capacity(out)
-            if filled || stream.unread(h.exchanges[k].reader) == 0 {
+    let mut got = 0u64
+    loop {
+        match stream.read_data(mut h.exchanges[k].reader, mut e, h.handle, id, mut out) {
+            Ok(n) => {
+                got += n
+                if let Some(remaining) = h.exchanges[k].remaining {
+                    h.exchanges[k].remaining = Some(remaining - n)
+                }
+                let full = list.len(out) == list.capacity(out)
+                if stream.unread(h.exchanges[k].reader) > 0 && (n == 0 || !full) {
+                    return Ok(got)
+                }
+                let before = list.len(events)
                 let result = handle_read(mut h, mut e, id, mut events)
                 close_on_error(h.handle, mut e, result)?
-            }
-            Ok(n)
-        },
-        Error(StreamFault(code)) => {
-            cancel_exchange(mut h, mut e, k, code, mut events)?
-            Error(code)
-        },
-        Error(ConnectionFault(code)) => {
-            quic.close(mut e, h.handle, code, list.new())
-            Error(code)
-        },
+                if full || list.len(events) == before {
+                    return Ok(got)
+                }
+                let Body(..) = events[before] else {
+                    return Ok(got)
+                }
+                list.truncate(mut events, before)
+            },
+            Error(StreamFault(code)) => {
+                cancel_exchange(mut h, mut e, k, code, mut events)?
+                // The caller still gets the frames read before the fault.
+                return if got > 0 {
+                    Ok(got)
+                } else {
+                    Error(code)
+                }
+            },
+            Error(ConnectionFault(code)) => {
+                quic.close(mut e, h.handle, code, list.new())
+                return Error(code)
+            },
+        }
     }
 }
 

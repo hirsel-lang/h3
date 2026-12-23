@@ -31,7 +31,8 @@ is refused, because one program holds one `quic`.
 Call `h3.start` on a QUIC connection negotiated with ALPN `h3`. Feed that
 connection's QUIC events to `h3.receive`. The server receives a decoded request,
 and the client receives informational and final response fields separately.
-Read DATA as it arrives with `h3.read_data`. Use `h3.respond` for response headers,
+Read a body as it arrives with `h3.read_data`; one call takes all the DATA that has
+arrived and fits. Use `h3.respond` for response headers,
 including 103 Early Hints, and `h3.send_data` to queue a shared payload slice.
 On the server, call `h3.release` once the handler finishes, including after a
 cancellation. Stream closure alone cannot replenish a handler's slot.
