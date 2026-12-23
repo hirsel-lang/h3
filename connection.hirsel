@@ -100,6 +100,7 @@ pub opaque type Connection {
     decoder_buf: Bytes,
     decode: qpack.Decoder,
     encode: qpack.Encoder,
+    feedback: Bytes,
     exchanges: List[Exchange],
     prefixes: List[Prefix],
     queued: u64,
@@ -145,6 +146,31 @@ fn send_prefix(
         h.queued += n - written
     }
     Ok(())
+}
+
+/// QPACK decoder instructions wait for the next head or reset this side sends, so they share
+/// its packet. An encoder never needs them to go on: it writes literals (RFC 9204 §2.1.2).
+/// This many bytes go at once, so a side that sends nothing still acknowledges.
+const FEEDBACK_BYTES: u64 = 16
+
+fn owe_feedback(mut h: Connection, mut e: quic.Endpoint) -> Result[(), Error] {
+    if list.len(h.feedback) < FEEDBACK_BYTES {
+        return Ok(())
+    }
+    send_feedback(mut h, mut e)
+}
+
+fn send_feedback(mut h: Connection, mut e: quic.Endpoint) -> Result[(), Error] {
+    if list.is_empty(h.feedback) {
+        return Ok(())
+    }
+    let data = replace(mut h.feedback, list.new())
+    let dec_stream = h.local[2]
+    let sent = send_prefix(mut h, mut e, dec_stream, data, false)
+    if let Error(_) = sent {
+        h.feedback = take data
+    }
+    sent
 }
 
 fn flush_prefix(mut h: Connection, mut e: quic.Endpoint, id: quic.StreamId) -> Result[bool, Error] {
@@ -218,6 +244,7 @@ pub fn start(
         decoder_buf: list.with_capacity(16),
         decode: take d,
         encode: take en,
+        feedback: list.new(),
         exchanges: list.new(),
         prefixes: list.new(),
         queued: 0,
@@ -498,6 +525,8 @@ fn send_fields(
             return Error(error)
         }
     }
+    // What the queue has no room for stays owed.
+    let _ = send_feedback(mut h, mut e)
     let sent = send_prefix(mut h, mut e, id, list.slice(frame, at, end), fin)
     if let Error(_) = sent {
         if dynamic {
@@ -716,7 +745,6 @@ fn consume_headers(
     let id = h.exchanges[k].id
     let quic.StreamId(n) = id
     let mut fields: List[qpack.Field] = list.new()
-    let mut feedback: Bytes = list.new()
     let mut valid = 0u64
     let decoded = qpack.decode_marked(
         mut h.decode,
@@ -725,7 +753,7 @@ fn consume_headers(
         u32_size(h.limits.field_section_bytes),
         mut fields,
         mut valid,
-        mut feedback,
+        mut h.feedback,
     )
     match decoded {
         Ok(Waiting) => {
@@ -736,11 +764,7 @@ fn consume_headers(
         Error(_) => return Error(ConnectionFault(wire.QPACK_DECOMPRESSION_FAILED)),
         Ok(Decoded) => (),
     }
-    if list.len(feedback) > 0 {
-        let dec_stream = h.local[2]
-        send_prefix(mut h, mut e, dec_stream, feedback, false)
-            ?=> |_| ConnectionFault(wire.H3_EXCESSIVE_LOAD)
-    }
+    owe_feedback(mut h, mut e) ?=> |_| ConnectionFault(wire.H3_EXCESSIVE_LOAD)
     let malformed: stream.Fault = StreamFault(wire.H3_MESSAGE_ERROR)
     match h.exchanges[k].phase {
         Head => {
@@ -885,12 +909,9 @@ fn reset_exchange(mut h: Connection, mut e: quic.Endpoint, k: u64, code: u64) ->
 
 fn cancel_qpack(mut h: Connection, mut e: quic.Endpoint, id: quic.StreamId) -> Result[(), u64] {
     let quic.StreamId(n) = id
-    let mut feedback: Bytes = list.new()
-    qpack.cancel(mut h.decode, n, mut feedback)
-    if list.len(feedback) > 0 {
-        let dec_stream = h.local[2]
-        send_prefix(mut h, mut e, dec_stream, feedback, false) ?=> |_| wire.H3_EXCESSIVE_LOAD
-    }
+    qpack.cancel(mut h.decode, n, mut h.feedback)
+    // A reset already sends a packet.
+    send_feedback(mut h, mut e) ?=> |_| wire.H3_EXCESSIVE_LOAD
     Ok(())
 }
 
@@ -1029,10 +1050,8 @@ fn qpack_encoder_readable(
         let full = control.read_qpack_encoder(mut h.decode, mut e, h.handle, id, mut h.encoder_buf)?
         let (_, after, _) = qpack.decoder_usage(h.decode)
         if after > before {
-            let mut feedback: Bytes = list.new()
-            qpack.insert_count_increment(after - before, mut feedback)
-            let dec_stream = h.local[2]
-            send_prefix(mut h, mut e, dec_stream, feedback, false) ?=> |_| wire.H3_EXCESSIVE_LOAD
+            qpack.insert_count_increment(after - before, mut h.feedback)
+            owe_feedback(mut h, mut e) ?=> |_| wire.H3_EXCESSIVE_LOAD
             let mut k = 0u64
             while k < list.len(h.exchanges) {
                 let s = h.exchanges[k].id
@@ -1256,6 +1275,7 @@ fn receives(
                 qpack.clear_blocked(mut h.decode)
                 list.clear(mut h.prefaces)
                 list.clear(mut h.prefixes)
+                list.clear(mut h.feedback)
                 list.clear(mut h.updates)
                 h.queued = 0
             },

@@ -55,6 +55,7 @@ jobs:
         hirsel.ai/h3@2/laws/max_push_id_persists_across_control_frames_and_reads
         hirsel.ai/h3@2/laws/only_connection_specific_fields_are_refused
         hirsel.ai/h3@2/laws/priority_update_overrides_header_in_both_arrival_orders
+        hirsel.ai/h3@2/laws/qpack_acknowledgments_share_the_next_head
         hirsel.ai/h3@2/laws/qpack_errors_close_http3_with_the_rfc_codes
         hirsel.ai/h3@2/laws/qpack_request_waits_for_the_complete_encoder_instruction
         hirsel.ai/h3@2/laws/request_authority_is_validated_before_dispatch
@@ -79,7 +80,7 @@ jobs:
         hirsel.ai/h3_server@1/laws/wakes_for_an_unacked_reply_and_an_idle_sibling
         hirsel.ai/h3_server@1/laws/wakes_parked_members_for_packets_connections_and_shutdown
         local/h3_connection@0/laws/one_connection_is_served_without_the_server_package
-      floors: '{".": 34, "server --grant Tasks --grant Cores=2 --grant Random --grant Clock --grant Net": 12, "examples/connection --grant Random --grant Clock --grant Net": 1}'
+      floors: '{".": 35, "server --grant Tasks --grant Cores=2 --grant Random --grant Clock --grant Net": 12, "examples/connection --grant Random --grant Clock --grant Net": 1}'
 
   released-toolchain:
     uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@cb2721d8d03a49262cef300103c831ff777bc34f

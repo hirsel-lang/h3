@@ -1741,3 +1741,39 @@ fn body_above_the_queue_limit_finishes_beside_steady_responses() -> Result[(), (
     assert(got[6] == large)
     Ok(())
 }
+
+/// QPACK acknowledgments wait for the next head this side sends, and go without one once
+/// enough are owed. If they never went, the peer's encoder would keep every section's
+/// entries and fall back to literals for the rest of the connection.
+@test
+fn qpack_acknowledgments_share_the_next_head() -> Result[(), ()] {
+    let decoder_stream = quic.StreamId(11)
+    let (mut client, mut server) = peers_with_streams(64)
+    settle(mut client, mut server, 1)
+    connected(mut client, true)
+    connected(mut server, false)
+    settle(mut client, mut server, 2)
+    let c = option.unwrap(client.handle)
+    let prelude = quic.received(client.q, c, decoder_stream)
+    let mut now = 1000000000u64
+    for _ in 0u64 .. 2 {
+        let id = client_get(mut client)
+        let told = quic.received(client.q, c, decoder_stream)
+        settle(mut client, mut server, now)
+        assert(quic.received(client.q, c, decoder_stream) == told)
+        answer(mut server, id, 200, list.new(), true)
+        release_slot(mut server, id)
+        let _ = pump(mut server, mut client, SERVER, now)
+        assert(quic.received(client.q, c, decoder_stream) > told)
+        settle(mut client, mut server, now)
+        now += 1000000000
+    }
+    let told = quic.received(client.q, c, decoder_stream)
+    assert(told > prelude)
+    for _ in 0u64 .. 32 {
+        let _ = client_get(mut client)
+        settle(mut client, mut server, now)
+    }
+    assert(quic.received(client.q, c, decoder_stream) >= told + 16)
+    Ok(())
+}
