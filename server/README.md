@@ -3,6 +3,9 @@
 `hirsel.ai/h3_server` serves [`hirsel.ai/h3`](../README.md) connections across bounded
 units. It needs `Tasks`, `Cores` and `Stderr` besides the rights of `h3`.
 
+A program adds this package, [`h3`](../README.md#which-package-to-add) and `quic`. A client needs
+only `h3` and `quic`.
+
 Call `h3_server.bind(net, address, limits)` once and use `h3_server.local_addr(group)` for the
 assigned port. One unit owns one UDP socket. With two or more units, one socket
 group steers QUIC connection IDs to their issuing units. Each member has

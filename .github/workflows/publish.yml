@@ -1,0 +1,73 @@
+name: Publish to Hirsel registry
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    environment: release
+    steps:
+      - name: Require main
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "Publishing requires refs/heads/main." >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@cb2721d8d03a49262cef300103c831ff777bc34f
+        with:
+          seed: bootstrap-ccd1dfb6
+          sha256: abe861cc137cd7ad2eec7a57b116a369d14a0bf628766b9a5f2a165c847eb50d
+      - id: store
+        uses: hirsel-lang/.github/.github/actions/hirsel-package-store@cb2721d8d03a49262cef300103c831ff777bc34f
+      - name: Configure the preview registry
+        run: |
+          XDG_CONFIG_HOME="$RUNNER_TEMP/xdg-config"
+          mkdir -p "$XDG_CONFIG_HOME/hirsel"
+          cat > "$XDG_CONFIG_HOME/hirsel/config.hdata" <<'HDATA'
+          user_v1.Config(
+              routes: [
+                  Route(
+                      prefix: HostPrefix("hirsel.ai"),
+                      url: "https://pkg.hirsel.ai",
+                      release_key: "pkg.hirsel.ai/log+ee71224e+AQK3oOLh5Of7WBgCTTtOqAmo3l9ze3UvDU93B+IMUNLm",
+                      status_key: "pkg.hirsel.ai/status+a062169c+AQXYpltyNmd9BNMXU0j8/ZBVYdDsh9mL5FRNcfV+3L0d",
+                      legal_key: "rwdIgW0t0iNMEmbGMP1ITHVmJQVikWfmpSF89kgMimA=",
+                      quorum: Preview,
+                  ),
+              ],
+          )
+          HDATA
+          printf 'XDG_CONFIG_HOME=%s\n' "$XDG_CONFIG_HOME" >> "$GITHUB_ENV"
+      - name: Run the package tests
+        env:
+          STORE: ${{ steps.store.outputs.path }}
+        run: |
+          hirsel test . --all --frozen --package-store "$STORE" --rerun --test-timeout 300 -j 2
+          hirsel test server --all --frozen --package-store "$STORE" --grant Tasks --grant Cores=2 --grant Random --grant Clock --grant Net --rerun --test-timeout 300 -j 2
+      - id: oidc
+        uses: hirsel-lang/.github/.github/actions/oidc-token-command@cb2721d8d03a49262cef300103c831ff777bc34f
+        with:
+          environment: release
+      # h3_server depends on h3. --workspace would refuse the local example and benchmark.
+      - name: Publish h3, then h3_server
+        env:
+          OIDC_SUBJECT: ${{ steps.oidc.outputs.subject }}
+          OIDC_CONTEXT: ${{ steps.oidc.outputs.context }}
+          OIDC_TOKEN_COMMAND: ${{ steps.oidc.outputs.token-command }}
+          SOURCE_COMMIT: ${{ steps.oidc.outputs.source-commit }}
+          STORE: ${{ steps.store.outputs.path }}
+        run: |
+          for package in . server; do
+            hirsel publish "$package" --package-store "$STORE" \
+              --oidc-subject "$OIDC_SUBJECT" \
+              --oidc-context "$OIDC_CONTEXT" \
+              --oidc-token-command "$OIDC_TOKEN_COMMAND" \
+              --source-commit "$SOURCE_COMMIT"
+          done

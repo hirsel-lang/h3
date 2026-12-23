@@ -9,6 +9,25 @@ This package serves one connection at a time on an endpoint you own.
 rights. To serve many connections over several cores, add
 [`hirsel.ai/h3_server`](server/README.md) from this repository.
 
+## Which package to add
+
+| You write | Add | Rights the program needs |
+|---|---|---|
+| a client, or a server on an endpoint you own | `h3`, and `quic` for the endpoint | `Net`, `Clock`, `Random`, `Secret` |
+| a server on several cores | `h3_server`, `h3` and `quic` | also `Tasks`, `Cores`, `Stderr` |
+
+```sh
+hirsel add github:hirsel-lang/h3 --allow Net,Clock,Random,Secret
+hirsel add github:hirsel-lang/quic@COMMIT --allow Net,Clock,Random,Secret
+# server on several cores
+hirsel add github:hirsel-lang/h3/server --allow Net,Clock,Random,Secret,Tasks,Cores,Stderr
+```
+
+COMMIT is the `rev` of `quic` in this package's [`hirsel.hdata`](hirsel.hdata); another revision
+is refused, because one program holds one `quic`.
+
+## Use
+
 Call `h3.start` on a QUIC connection negotiated with ALPN `h3`. Feed that
 connection's QUIC events to `h3.receive`. The server receives a decoded request,
 and the client receives informational and final response fields separately.
