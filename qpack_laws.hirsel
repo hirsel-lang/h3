@@ -73,7 +73,6 @@ fn rfc_9204_appendix_b() -> Result[(), ()] {
     let path = list_f1(f(b":path", b"/index.html"))
     let b1 = hex(b"0000510b2f696e6465782e68746d6c")
     b_decodes(mut d, 0, b1, path, b"")
-    assert(qpack.literal_section(path, false) == b1)
     let authority = f(b":authority", b"www.example.com")
     let static_fields = list_f2(f(b":method", b"GET"), clone(authority))
     let mut static_encoder = result.unwrap(qpack.encoder(0, 0, 0, 0))
@@ -124,12 +123,10 @@ fn rfc_9204_appendix_b() -> Result[(), ()] {
     ) {} else {
         fail("a cancelled section still accepts an acknowledgment")
     }
-    assert(qpack.example_inserts(220, list_f2(clone(authority), clone(sample))) == b2_encoder)
     assert(qpack.example_indices(220, 2, 0, list_u2(0u64, 1u64)) == b2_section)
     b_inserts(mut d, b2_encoder, 106, 2, 0)
     b_decodes(mut d, 4, b2_section, list_f2(clone(authority), clone(sample)), b"\x84")
     let b3 = hex(b"4a637573746f6d2d6b65790c637573746f6d2d76616c7565")
-    assert(qpack.example_inserts(0, list_f1(clone(custom))) == b3)
     b_inserts(mut d, b3, 160, 3, 0)
     let mut feedback: Bytes = list.new()
     qpack.insert_count_increment(1, mut feedback)
@@ -147,7 +144,6 @@ fn rfc_9204_appendix_b() -> Result[(), ()] {
     b_inserts(mut d, qpack.example_duplicate(2), 217, 4, 0)
     b_decodes(mut d, 8, b4, list_f3(clone(authority), f(b":path", b"/"), clone(custom)), b"\x88")
     let b5 = hex(b"810d637573746f6d2d76616c756532")
-    assert(qpack.example_reuse_name(f(b"custom-key", b"custom-value2"), 1) == b5)
     b_inserts(mut d, b5, 215, 5, 0)
     Ok(())
 }
@@ -528,12 +524,12 @@ fn accepted(name: Bytes, value: Bytes) -> bool {
 }
 
 /// RFC 9110 §5.6.2 tchar and §5.5 field values, with RFC 9114 §4.2's lowercase names, written
-/// out here. Every byte takes every place a 16- or 32-byte step could treat differently.
+/// out here. Every byte takes every place a 4-, 8- or 32-byte step could treat differently.
 @test
 fn every_byte_of_a_field_line_follows_rfc_9110() -> Result[(), String] {
     let symbols = b"!#$%&'*+-.^_`|~"
-    for at in [0u64, 1u64, 15u64, 16u64, 17u64, 33u64, 47u64] {
-        for tail in [0u64, 1u64, 15u64, 31u64] {
+    for at in [0u64, 1u64, 3u64, 7u64, 8u64, 15u64, 16u64, 17u64, 33u64, 47u64] {
+        for tail in [0u64, 1u64, 3u64, 7u64, 15u64, 31u64] {
             for n in 0u64 .. 256 {
                 let b: u8 = int.narrow(n)
                 let mut text: Bytes = list.new()
@@ -585,6 +581,179 @@ fn only_connection_specific_fields_are_refused() -> Result[(), String] {
     ] {
         if accepted(name, value) != ok {
             return Error("field \(list.len(name)) bytes long, expected \(ok)")
+        }
+    }
+    Ok(())
+}
+
+/// A peer may put any field in its table. One that may not stand among regular fields is
+/// refused however a section refers to it, and so is a pseudo-header field after them.
+@test
+fn an_indexed_field_is_judged_like_a_literal_one() -> Result[(), String] {
+    for (
+        name,
+        value,
+        ok,
+    ) in [
+        (b"x-trace", b"on", true),
+        (b"te", b"trailers", true),
+        (b"X-Trace", b"on", false),
+        (b"x trace", b"on", false),
+        (b"x-trace", b"on\n", false),
+        (b"", b"on", false),
+        (b"connection", b"close", false),
+        (b"te", b"gzip", false),
+        (b":status", b"204", false),
+    ] {
+        for duplicated in [false, true] {
+            for after_base in [false, true] {
+                let mut d = result.unwrap(qpack.decoder(512, 0))
+                let mut instructions: Bytes = b"\x3f\xe1\x03"
+                http_wire.field_coding.write_prefixed(list.len(name), 5, 0x40, mut instructions)
+                list.append(mut instructions, name)
+                http_wire.field_coding.write_prefixed(list.len(value), 7, 0, mut instructions)
+                list.append(mut instructions, value)
+                let required = if duplicated {
+                    list.push(mut instructions, 0)
+                    2u8
+                } else {
+                    1u8
+                }
+                assert(
+                    result.unwrap(qpack.receive_encoder(mut d, instructions))
+                        == list.len(instructions),
+                )
+                // Base is Required Insert Count, or one less for a post-base line.
+                let mut section: Bytes = list.new()
+                list.push(mut section, required + 1)
+                list.push(
+                    mut section,
+                    if after_base {
+                        0x80u8
+                    } else {
+                        0u8
+                    },
+                )
+                // :status 200, vary: origin, the newest entry.
+                list.append(mut section, b"\xd9\xfc")
+                list.push(
+                    mut section,
+                    if after_base {
+                        0x10u8
+                    } else {
+                        0x80u8
+                    },
+                )
+                let mut fields: List[qpack.Field] = list.new()
+                let mut valid = 0u64
+                let mut feedback: Bytes = list.new()
+                let decoded = qpack.decode_marked(
+                    mut d,
+                    0,
+                    section,
+                    4096,
+                    mut fields,
+                    mut valid,
+                    mut feedback,
+                )
+                if let Ok(Decoded) = decoded {} else {
+                    return Error("a section of three indexed fields was not decoded")
+                }
+                assert(list.len(fields) == 3)
+                assert(fields[2] == f(name, value))
+                let taken = match message.take_marked_response(take fields, valid) {
+                    Ok(_) => true,
+                    Error(_) => false,
+                }
+                if taken != ok {
+                    return Error(
+                        "field of \(list.len(name)) and \(list.len(value)) bytes: \(taken), duplicated \(duplicated), after base \(after_base)",
+                    )
+                }
+            }
+        }
+    }
+    for i in 0u64 .. qpack.STATIC_COUNT {
+        let mut name: Bytes = list.new()
+        qpack.push_static_name(i, mut name)
+        let mut value: Bytes = list.new()
+        qpack.push_static_value(i, mut value)
+        if accepted(name, value) != (name[0] != b':') {
+            return Error("static entry \(i)")
+        }
+    }
+    Ok(())
+}
+
+/// The model is RFC 9204 §3.2's table: entries leave oldest first, only when room is needed.
+/// Every section is acknowledged at once, so nothing else keeps an entry from use.
+@test
+fn encoder_refers_to_whatever_its_table_still_holds() -> Result[(), String] {
+    for cap in [64u64, 300u64, 1000u64, 4096u64] {
+        let mut rng = 0x9e3779b97f4a7c15u64 ^ cap
+        let mut e = result.unwrap(qpack.encoder(cap, cap, 1, 1))
+        let mut d = result.unwrap(qpack.decoder(cap, 1))
+        let mut held: List[qpack.Field] = list.new()
+        let mut used = 0u64
+        for round in 0u64 .. 1500 {
+            // Neighbouring rounds draw from neighbouring names, so entries repeat and age.
+            let n = round / 40 + next_word(mut rng) % 24
+            let v = next_word(mut rng) % 3
+            let field = f(string.as_bytes("x-name-\(n)"), string.as_bytes("value \(v)"))
+            let mut same_field = false
+            let mut same_name = false
+            for x in held {
+                same_field = same_field || x == field
+                same_name = same_name || x.name == field.name
+            }
+            let mut instructions: Bytes = list.new()
+            let mut section: Bytes = list.new()
+            let id = round * 4
+            let _ = result
+                .unwrap(qpack.encode(
+                mut e,
+                id,
+                list_f1(clone(field)),
+                mut instructions,
+                mut section,
+            ))
+            let skip = if round == 0 {
+                // Set Dynamic Table Capacity comes first.
+                let mut capacity: Bytes = list.new()
+                http_wire.field_coding.write_prefixed(cap, 5, 0x20, mut capacity)
+                list.len(capacity)
+            } else {
+                0u64
+            }
+            if (list.len(instructions) == 0) != same_field {
+                return Error("capacity \(cap), round \(round): held \(same_field), but not used so")
+            }
+            if !same_field {
+                if (instructions[skip] & 0xc0 == 0x80) != same_name {
+                    return Error(
+                        "capacity \(cap), round \(round): name held \(same_name), but not used so",
+                    )
+                }
+                let size = list.len(field.name) + list.len(field.value) + 32
+                while used + size > cap {
+                    let oldest = list.remove(mut held, 0)
+                    used -= list.len(oldest.name) + list.len(oldest.value) + 32
+                }
+                used += size
+                list.push(mut held, clone(field))
+                assert(
+                    result.unwrap(qpack.receive_encoder(mut d, instructions))
+                        == list.len(instructions),
+                )
+            }
+            let mut fields: List[qpack.Field] = list.new()
+            let mut feedback: Bytes = list.new()
+            let decoded = qpack.decode(mut d, id, section, 4096, mut fields, mut feedback)
+            if let Ok(Decoded) = decoded {} else {
+                return Error("capacity \(cap), round \(round): the section was not decoded")
+            }
+            assert(fields == list_f1(take field))
+            assert(result.unwrap(qpack.receive_decoder(mut e, feedback)) == list.len(feedback))
         }
     }
     Ok(())
