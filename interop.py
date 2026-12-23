@@ -6,6 +6,10 @@ values longer than the dynamic table, with a body larger than the receiver's flo
 windows and trailers. The server answers with the same fields, body and trailers. The oracle
 is what aioquic itself encoded or decoded, and hashlib for the bodies.
 
+Each server also refuses one upload with a whole response while the body is still arriving, and
+stops the rest with H3_NO_ERROR (RFC 9114 section 4.1). aioquic stops one reply half way. Only
+that request may end: those before, beside and after it finish.
+
 A field section uses the dynamic table exactly when its Required Insert Count is not zero, so
 its first byte is not zero (RFC 9204 section 4.5.1). Every direction must show such a section.
 
@@ -19,6 +23,7 @@ import argparse
 import asyncio
 import datetime
 import hashlib
+import sys
 from pathlib import Path
 
 from aioquic.asyncio import QuicConnectionProtocol, connect, serve
@@ -34,7 +39,9 @@ from cryptography.x509.oid import NameOID
 DEADLINE = 30
 ROUNDS = 6
 BODY = 300_000
+H3_NO_ERROR = 0x100
 H3_REQUEST_REJECTED = 0x10B
+H3_REQUEST_CANCELLED = 0x10C
 H3_MESSAGE_ERROR = 0x10E
 
 FIELDS = [
@@ -199,12 +206,13 @@ class RecordingH3(H3Connection):
 
 
 class Peer(QuicConnectionProtocol):
-    """One aioquic connection. As a server it echoes, and rejects its request number `reject`."""
+    """One aioquic connection. As a server it echoes, except that it rejects its request number
+    `reject` and answers its request number `refuse` with 413 half way through the body."""
 
-    def __init__(self, *args, reject=None, made=None, **kwargs):
+    def __init__(self, *args, reject=None, refuse=None, made=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.http = RecordingH3(self._quic)
-        self.reject = reject
+        self.reject, self.refuse, self.cancel = reject, refuse, None
         self.messages, self.done, self.finished = {}, {}, []
         self.closed = None
         if made is not None:
@@ -228,6 +236,14 @@ class Peer(QuicConnectionProtocol):
                     self.http.terminate_request(e.stream_id, error_code=H3_REQUEST_REJECTED)
             else:
                 message['body'] += e.data
+                half = len(message['body']) >= BODY // 2
+                if half and e.stream_id == self.cancel:
+                    self.cancel = None
+                    self._quic.stop_stream(e.stream_id, H3_REQUEST_CANCELLED)
+                if half and not self._quic.configuration.is_client and e.stream_id // 4 == self.refuse:
+                    self.refuse = None
+                    self.http.send_headers(e.stream_id, [(b':status', b'413')], True)
+                    self._quic.stop_stream(e.stream_id, H3_NO_ERROR)
             if e.stream_ended:
                 self.finish(e.stream_id, message)
         self.transmit()
@@ -242,17 +258,20 @@ class Peer(QuicConnectionProtocol):
         self.http.send_data(stream_id, bytes(message['body']), False)
         self.http.send_headers(stream_id, message['sections'][1], True)
 
-    def request(self, extra=()):
+    def request(self, extra=(), path=b'/echo', cancel=False):
+        """The answer to come: a message, or the code that reset it. `cancel` stops the reply."""
         stream_id = self._quic.get_next_available_stream_id()
+        if cancel:
+            self.cancel = stream_id
         self.done[stream_id] = asyncio.get_running_loop().create_future()
-        self.http.send_headers(stream_id, REQUEST + wire(FIELDS) + list(extra))
+        self.http.send_headers(stream_id, REQUEST + [(b':path', path)] + wire(FIELDS) + list(extra))
         self.http.send_data(stream_id, pattern(BODY), False)
         self.http.send_headers(stream_id, wire(TRAILERS), True)
         self.transmit()
         return self.done[stream_id]
 
 
-REQUEST = [(b':method', b'POST'), (b':scheme', b'https'), (b':authority', b'localhost'), (b':path', b'/echo')]
+REQUEST = [(b':method', b'POST'), (b':scheme', b'https'), (b':authority', b'localhost')]
 
 
 def check_message(who, message, pseudo):
@@ -311,10 +330,21 @@ async def hirsel_server(args, authority, other):
             # RFC 9114 section 4.2: a connection-specific field makes the request malformed.
             refused = await peer.request([(b'connection', b'close')])
             require(refused == H3_MESSAGE_ERROR, f'Hirsel answered a malformed request with {refused!r}')
-            answers += await asyncio.gather(*(peer.request() for _ in range(3)))
+            beside = asyncio.gather(*(peer.request() for _ in range(3)))
+            stopped = await peer.request(cancel=True)
+            require(stopped == H3_REQUEST_CANCELLED, f'Hirsel ended a stopped reply with {stopped!r}')
+            early = await peer.request(path=b'/refused')
+            require(isinstance(early, dict) and early['sections'] == [[(b':status', b'413')]] and not early['body'],
+                    f'Hirsel refused an upload with {early!r:.200}')
+            answers += await beside
+            answers.append(await peer.request())
             for answer in answers:
                 check_message('Hirsel server', answer, [(b':status', b'200')])
             check_dynamic('Hirsel server', peer.http)
+    except BaseException:
+        await stop(child)
+        print((await child.stdout.read()).decode()[-2000:], file=sys.stderr)
+        raise
     finally:
         await stop(child)
 
@@ -340,9 +370,9 @@ def parse_reports(lines):
 async def hirsel_client(args, leaf, key):
     configuration = QuicConfiguration(is_client=False, alpn_protocols=['h3'])
     configuration.certificate, configuration.private_key = leaf, key
-    made, rejected = [], 2
+    made, rejected, refused = [], 2, 3
     server = await serve('127.0.0.1', 0, configuration=configuration,
-                         create_protocol=lambda *a, **k: Peer(*a, reject=rejected, made=made, **k))
+                         create_protocol=lambda *a, **k: Peer(*a, reject=rejected, refuse=refused, made=made, **k))
     port = server._transport.get_extra_info('sockname')[1]
     fields = [f'{n}={v}' for n, v in FIELDS] + [f'+{n}={v}' for n, v in TRAILERS]
 
@@ -369,12 +399,16 @@ async def hirsel_client(args, leaf, key):
             require(report == H3_REQUEST_REJECTED, f'the rejected request gave {report!r}')
             continue
         require(isinstance(report, dict), f'request {i} was cancelled with {report}')
+        if i == refused:
+            empty = {'sections': [[(b':status', b'413')], []], 'body': ['0', hashlib.sha256().hexdigest()]}
+            require(report == empty, f'the refused upload gave {report!r:.200}')
+            continue
         digest = [str(BODY), hashlib.sha256(pattern(BODY)).hexdigest()]
         require(report['body'] == digest, f'Hirsel client: body {report["body"]}, not {digest}')
         check_message('Hirsel client', report | {'body': pattern(BODY)}, [(b':status', b'200')])
-    require(len(made) == 1 and len(made[0].finished) == ROUNDS - 1, 'aioquic did not finish every accepted request')
+    require(len(made) == 1 and len(made[0].finished) == ROUNDS - 2, 'aioquic did not finish every accepted request')
     for message in made[0].finished:
-        check_message('aioquic server', message, REQUEST)
+        check_message('aioquic server', message, REQUEST + [(b':path', b'/echo')])
     check_dynamic('Hirsel client', made[0].http)
 
 

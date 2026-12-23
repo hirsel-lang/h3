@@ -2,7 +2,8 @@
 // Usage: interop server
 //        interop client PORT PIN_HEX ROUNDS BODY_BYTES FIELD...
 // The server reads cert.der and key.der from its directory, prints `bound <port>`, and answers
-// each request with status 200 and the request's own fields, body and trailers.
+// each request with status 200 and the request's own fields, body and trailers. It refuses
+// /refused with 413 as soon as the head is in, and skips what the same batch still holds of it.
 // The client sends ROUNDS requests one after another. A FIELD is name=value, or +name=value for
 // a trailer. For each it prints what it read: `head <status>`, `field <name> <value>` and
 // `trailer <name> <value>` in hex, `body <count> <sha256>`, then `finished`, or
@@ -169,6 +170,10 @@ fn handle(mut s: Side, mut h: h3.Connection, take first: List[h3.Event], out: St
         let mut more: List[h3.Event] = list.new()
         for event in batch {
             match event {
+                Requested(id, request) if request.path == Some(b"/refused") => {
+                    result.unwrap(h3.respond(mut h, mut s.q, id, 413, list.new(), true))
+                    result.unwrap(h3.release(mut h, mut s.q, id))
+                },
                 Requested(id, request) => track(mut s, id, request.fields),
                 Responded(id, head) => {
                     track(mut s, id, list.new())
@@ -180,15 +185,19 @@ fn handle(mut s: Side, mut h: h3.Connection, take first: List[h3.Event], out: St
                 Body(id, _) => {
                     list.clear(mut s.buf)
                     let _ = h3.read_data(mut h, mut s.q, id, mut s.buf, mut more)
-                    let i = option.unwrap(find(s.exchanges, id))
-                    list.append(mut s.exchanges[i].body, s.buf)
+                    if let Some(i) = find(s.exchanges, id) {
+                        list.append(mut s.exchanges[i].body, s.buf)
+                    }
                 },
                 Trailers(id, fields) => {
-                    let i = option.unwrap(find(s.exchanges, id))
-                    s.exchanges[i].trailers = clone(fields)
+                    if let Some(i) = find(s.exchanges, id) {
+                        s.exchanges[i].trailers = clone(fields)
+                    }
                 },
                 Finished(id) => {
-                    let i = option.unwrap(find(s.exchanges, id))
+                    let Some(i) = find(s.exchanges, id) else {
+                        continue
+                    }
                     if s.client {
                         report(mut s, i, out)
                     } else {
@@ -202,6 +211,9 @@ fn handle(mut s: Side, mut h: h3.Connection, take first: List[h3.Event], out: St
                     say(out, "cancelled \(code)")
                     if let Some(i) = find(s.exchanges, id) {
                         let _ = list.remove(mut s.exchanges, i)
+                        if !s.client {
+                            result.unwrap(h3.release(mut h, mut s.q, id))
+                        }
                     }
                 },
                 _ => (),
