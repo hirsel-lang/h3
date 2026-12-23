@@ -144,29 +144,27 @@ pub fn encode_section(fields: List[Field], mut out: Bytes) {
     list.push(mut out, 0)
     list.push(mut out, 0)
     for f in fields {
-        write_static_field(f, true, mut out)
-    }
-}
-
-fn write_literal(s: Bytes, bits: u64, flags: u8, h_bit: u8, huffman: bool, mut out: Bytes) {
-    if huffman {
-        write_string(s, bits, flags, h_bit, mut out)
-    } else {
-        http_wire.field_coding.write_prefixed(list.len(s), bits, flags, mut out)
-        list.append(mut out, s)
+        write_static_field(f, mut out)
     }
 }
 
 fn sensitive(name: Bytes) -> bool noalloc {
-    name == string.as_bytes("authorization")
-        || name == string.as_bytes("proxy-authorization")
-        || name == string.as_bytes("cookie")
-        || name == string.as_bytes("set-cookie")
+    match list.len(name) {
+        6 => name == string.as_bytes("cookie"),
+        10 => name == string.as_bytes("set-cookie"),
+        13 => name == string.as_bytes("authorization"),
+        19 => name == string.as_bytes("proxy-authorization"),
+        _ => false,
+    }
 }
 
-fn write_static_field(f: Field, huffman: bool, mut out: Bytes) {
-    let (exact, name) = find_static(f.name, f.value)
-    let never = sensitive(f.name)
+fn write_static_field(f: Field, mut out: Bytes) {
+    write_matched_field(f, find_static(f.name, f.value), sensitive(f.name), mut out)
+}
+
+/// A line that refers to the static table only. found is what find_static answers for f.
+fn write_matched_field(f: Field, found: (Option[u64], Option[u64]), never: bool, mut out: Bytes) {
+    let (exact, name) = found
     if let Some(i) = exact {
         if !never {
             http_wire.field_coding.write_prefixed(i, 6, 0xc0, mut out)
@@ -186,9 +184,9 @@ fn write_static_field(f: Field, huffman: bool, mut out: Bytes) {
         } else {
             0x20u8
         }
-        write_literal(f.name, 3, flags, 0x08, huffman, mut out)
+        write_string(f.name, 3, flags, 0x08, mut out)
     }
-    write_literal(f.value, 7, 0, 0x80, huffman, mut out)
+    write_string(f.value, 7, 0, 0x80, mut out)
 }
 
 fn charge(mut used: u64, add: u64, limit: u64) -> Result[(), QpackError] noalloc {
@@ -208,19 +206,43 @@ fn field_size(f: Field) -> u64 noalloc {
     list.len(f.name) + list.len(f.value) + FIELD_OVERHEAD
 }
 
-fn named(t: Table, is_static: bool, index: u64) -> Result[Field, QpackError] {
+/// Appends the field an indexed line names, and marks it in valid.
+fn push_indexed(
+    t: Table,
+    is_static: bool,
+    index: u64,
+    max_size: u64,
+    mut used: u64,
+    mut fields: List[Field],
+    mut valid: u64,
+) -> Result[(), QpackError] {
+    let at = list.len(fields)
     if is_static {
         if index >= STATIC_COUNT {
             return Error(Decompression)
         }
         let (a, b, c, d) = static_bounds(index)
+        charge(mut used, (b - a) + (d - c) + FIELD_OVERHEAD, max_size)?
         let text = string.as_bytes(STATIC_TEXT)
-        return Ok(Field(name: clone(list.slice(text, a, b)), value: clone(list.slice(text, c, d))))
+        // Every regular field of the static table is valid.
+        if at < 64 && text[a] != b':' {
+            valid = valid | (1u64 << at)
+        }
+        list.push(
+            mut fields,
+            Field(name: clone(list.slice(text, a, b)), value: clone(list.slice(text, c, d))),
+        )
+        return Ok(())
     }
     let Some(entry) = table_entry(t, index) else {
         return Error(Decompression)
     }
-    Ok(clone(entry))
+    charge(mut used, field_size(entry.field), max_size)?
+    if at < 64 && entry.valid {
+        valid = valid | (1u64 << at)
+    }
+    list.push(mut fields, clone(entry.field))
+    Ok(())
 }
 
 fn copy_name(t: Table, is_static: bool, index: u64) -> Result[Bytes, QpackError] {
@@ -234,7 +256,7 @@ fn copy_name(t: Table, is_static: bool, index: u64) -> Result[Bytes, QpackError]
     let Some(entry) = table_entry(t, index) else {
         return Error(Decompression)
     }
-    Ok(clone(entry.name))
+    Ok(clone(entry.field.name))
 }
 
 fn dynamic_ref(
@@ -269,13 +291,14 @@ fn decode_fields(
     required: u64,
     base: u64,
     mut fields: List[Field],
+    mut valid: u64,
 ) -> Result[(), QpackError] {
     let mut i = at
     let mut used = 0u64
+    // A line takes at least one byte.
+    list.reserve(mut fields, order.min(end - at, 16))
     while i < end {
         let b = input[i]
-        let mut name: Bytes = list.new()
-        let mut indexed: Option[Field] = None
         if b & 0x80 != 0 {
             let is_static = b & 0x40 != 0
             let rel = need(http_wire.field_coding.read_prefixed(input, mut i, end, 6))?
@@ -284,8 +307,17 @@ fn decode_fields(
             } else {
                 dynamic_ref(base, rel, required, false)?
             }
-            indexed = Some(named(t, is_static, index)?)
-        } else if b & 0x40 != 0 {
+            push_indexed(t, is_static, index, max_size, mut used, mut fields, mut valid)?
+            continue
+        }
+        if b & 0xf0 == 0x10 {
+            let rel = need(http_wire.field_coding.read_prefixed(input, mut i, end, 4))?
+            let index = dynamic_ref(base, rel, required, true)?
+            push_indexed(t, false, index, max_size, mut used, mut fields, mut valid)?
+            continue
+        }
+        let mut name: Bytes = list.new()
+        if b & 0x40 != 0 {
             let is_static = b & 0x10 != 0
             let rel = need(http_wire.field_coding.read_prefixed(input, mut i, end, 4))?
             let index = if is_static {
@@ -296,23 +328,15 @@ fn decode_fields(
             name = copy_name(t, is_static, index)?
         } else if b & 0x20 != 0 {
             read_string(input, mut i, end, 3, 0x08, left(used, max_size), mut name)?
-        } else if b & 0x10 != 0 {
-            let rel = need(http_wire.field_coding.read_prefixed(input, mut i, end, 4))?
-            indexed = Some(named(t, false, dynamic_ref(base, rel, required, true)?)?)
         } else {
             let rel = need(http_wire.field_coding.read_prefixed(input, mut i, end, 3))?
             name = copy_name(t, false, dynamic_ref(base, rel, required, true)?)?
         }
-        if let Some(take f) = indexed {
-            charge(mut used, field_size(f), max_size)?
-            list.push(mut fields, take f)
-        } else {
-            charge(mut used, list.len(name) + FIELD_OVERHEAD, max_size)?
-            let mut value: Bytes = list.new()
-            read_string(input, mut i, end, 7, 0x80, max_size - used, mut value)?
-            charge(mut used, list.len(value), max_size)?
-            list.push(mut fields, Field(name: take name, value: take value))
-        }
+        charge(mut used, list.len(name) + FIELD_OVERHEAD, max_size)?
+        let mut value: Bytes = list.new()
+        read_string(input, mut i, end, 7, 0x80, max_size - used, mut value)?
+        charge(mut used, list.len(value), max_size)?
+        list.push(mut fields, Field(name: take name, value: take value))
     }
     Ok(())
 }
@@ -327,5 +351,6 @@ pub fn decode_section(
 ) -> Result[(), QpackError] {
     let t = table(0)
     let (required, base, start) = field_prefix(t, input, at, end, None)?
-    decode_fields(t, input, start, end, max_size, required, base, mut fields)
+    let mut valid = 0u64
+    decode_fields(t, input, start, end, max_size, required, base, mut fields, mut valid)
 }

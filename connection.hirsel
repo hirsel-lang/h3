@@ -498,7 +498,7 @@ pub fn request(
     if !h.client || h.peer_goaway != None || h.local_goaway != None {
         return Error(State)
     }
-    let head = message.request_head(fields) ?=> |_| Message
+    let head = message.request_head(fields, 0) ?=> |_| Message
     if head.protocol != None && !h.peer_connect {
         return Error(State)
     }
@@ -695,12 +695,14 @@ fn consume_headers(
     let quic.StreamId(n) = id
     let mut fields: List[qpack.Field] = list.new()
     let mut feedback: Bytes = list.new()
-    let decoded = qpack.decode(
+    let mut valid = 0u64
+    let decoded = qpack.decode_marked(
         mut h.decode,
         n,
         section,
         u32_size(h.limits.field_section_bytes),
         mut fields,
+        mut valid,
         mut feedback,
     )
     match decoded {
@@ -721,7 +723,7 @@ fn consume_headers(
     match h.exchanges[k].phase {
         Head => {
             if h.client {
-                let r = message.take_response(take fields) ?=> |_| malformed
+                let r = message.take_marked_response(take fields, valid) ?=> |_| malformed
                 if r.status < 200 {
                     list.push(mut events, Informational(id, take r))
                     return Ok(true)
@@ -743,7 +745,7 @@ fn consume_headers(
                         return Error(StreamFault(wire.H3_REQUEST_REJECTED))
                     }
                 }
-                let req = message.take_request(take fields) ?=> |_| malformed
+                let req = message.take_marked_request(take fields, valid) ?=> |_| malformed
                 if req.protocol != None && !h.limits.enable_connect_protocol {
                     return Error(malformed)
                 }

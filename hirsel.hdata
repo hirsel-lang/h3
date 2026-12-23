@@ -1,6 +1,6 @@
 pkg_v1.Package(
     name: "hirsel.ai/h3",
-    version: "1.0.32",
+    version: "1.0.33",
     min_hirsel: "0.6.0",
     description: Some(
         "HTTP/3 request streams, bounded QPACK, and extensible HTTP priorities over QUIC.",
@@ -26,10 +26,10 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/http_wire",
                 major: 1,
-                root: "sha256:95a688f90f5b225d5086a00cf740968afa26386321888f49c242c610d8ef0ede",
+                root: "sha256:5cb60f066c18107203266c604ad4b3a14802e6ad41802f87d83109b7bbacdc6a",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/http_wire",
-                    rev: "a33afb43b0a44de1dd9fb693baa1aaf5275ca7a0",
+                    rev: "78245ea7dc11687cde744768c8f7b3e2b9e729f6",
                     reference: None,
                     dir: None,
                 ),

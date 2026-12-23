@@ -1,8 +1,14 @@
 /// Default dynamic table capacity advertised by HTTP/3.
 pub const DEFAULT_DYNAMIC_CAP: u64 = 4096
 
+/// valid says that the field may stand in any section after its pseudo-header fields.
+type Entry {
+    field: Field,
+    valid: bool
+}
+
 type Table {
-    entries: List[Option[Field]],
+    entries: List[Option[Entry]],
     head: u64,
     len: u64,
     capacity: u64,
@@ -23,7 +29,7 @@ fn table(max_capacity: u64) -> Table noalloc {
     )
 }
 
-fn table_entry(t: Table, absolute: u64) -> Option[View[Field]] in t noalloc {
+fn table_entry(t: Table, absolute: u64) -> Option[View[Entry]] in t noalloc {
     let first = t.inserts - t.len
     if absolute < first || absolute >= t.inserts {
         return None
@@ -37,13 +43,13 @@ fn table_entry(t: Table, absolute: u64) -> Option[View[Field]] in t noalloc {
 fn evict(mut t: Table, target: u64) noalloc {
     while t.used > target {
         let oldest = option.unwrap(replace(mut t.entries[t.head], None))
-        t.used -= field_size(oldest)
+        t.used -= field_size(oldest.field)
         t.head = (t.head + 1) % list.len(t.entries)
         t.len -= 1
     }
 }
 
-fn insert(mut t: Table, take f: Field) -> Result[(), QpackError] {
+fn insert(mut t: Table, take f: Field, valid: bool) -> Result[(), QpackError] {
     let size = field_size(f)
     if size > t.capacity || t.inserts >= wire.MAX_VARINT {
         return Error(EncoderStream)
@@ -51,7 +57,7 @@ fn insert(mut t: Table, take f: Field) -> Result[(), QpackError] {
     evict(mut t, t.capacity - size)
     if t.len == list.len(t.entries) {
         let slots = order.max(4u64, 2 * t.len)
-        let mut grown: List[Option[Field]] = list.with_capacity(slots)
+        let mut grown: List[Option[Entry]] = list.with_capacity(slots)
         for i in 0u64 .. t.len {
             let at = (t.head + i) % t.len
             list.push(mut grown, replace(mut t.entries[at], None))
@@ -63,7 +69,7 @@ fn insert(mut t: Table, take f: Field) -> Result[(), QpackError] {
         t.head = 0
     }
     let tail = (t.head + t.len) % list.len(t.entries)
-    t.entries[tail] = Some(take f)
+    t.entries[tail] = Some(Entry(field: take f, valid: valid))
     t.len += 1
     t.used += size
     t.inserts += 1
@@ -184,6 +190,21 @@ pub fn decode(
     mut fields: List[Field],
     mut feedback: Bytes,
 ) -> Result[Section, QpackError] {
+    let mut valid = 0u64
+    decode_marked(mut d, stream, input, max_size, mut fields, mut valid, mut feedback)
+}
+
+/// Like decode. Bit i of valid is set only when field i, one of the first 64, is a regular
+/// field message.regular accepts. fields must be empty.
+pkg fn decode_marked(
+    mut d: Decoder,
+    stream: u64,
+    input: Bytes,
+    max_size: u64,
+    mut fields: List[Field],
+    mut valid: u64,
+    mut feedback: Bytes,
+) -> Result[Section, QpackError] {
     let pending = blocked_index(d, stream)
     let known = match pending {
         Some(k) => Some(d.blocked[k].1),
@@ -202,7 +223,17 @@ pub fn decode(
     if let Some(k) = pending {
         let _ = list.remove(mut d.blocked, k)
     }
-    decode_fields(d.table, input, start, list.len(input), max_size, required, base, mut fields)?
+    decode_fields(
+        d.table,
+        input,
+        start,
+        list.len(input),
+        max_size,
+        required,
+        base,
+        mut fields,
+        mut valid,
+    )?
     if required != 0 {
         http_wire.field_coding.write_prefixed(stream, 7, 0x80, mut feedback)
     }
@@ -289,8 +320,11 @@ pub fn receive_encoder(mut d: Decoder, input: Bytes) -> Result[u64, QpackError] 
                 return Ok(at)
             }
             let absolute = relative(d.table, index)?
-            let f = named(d.table, false, absolute) ?=> |_| EncoderStream
-            insert(mut d.table, take f)?
+            let (f, valid) = match table_entry(d.table, absolute) {
+                Some(entry) => (clone(entry.field), entry.valid),
+                None => return Error(EncoderStream),
+            }
+            insert(mut d.table, take f, valid)?
             at = i
             continue
         }
@@ -326,7 +360,8 @@ pub fn receive_encoder(mut d: Decoder, input: Bytes) -> Result[u64, QpackError] 
         }
         let mut value: Bytes = list.new()
         insert_string(input, mut i, stop, 7, 0x80, room - list.len(name), mut value)?
-        insert(mut d.table, Field(name: take name, value: take value))?
+        let valid = message.regular(name, value)
+        insert(mut d.table, Field(name: take name, value: take value), valid)?
         at = i
     }
     Ok(at)
@@ -344,6 +379,7 @@ type Outstanding {
 
 pub opaque type Encoder {
     table: Table,
+    index: http_wire.field_index.Index,
     capacity: u64,
     peer_known: u64,
     blocked_limit: u64,
@@ -364,6 +400,7 @@ pub fn encoder(
     }
     Ok(Encoder(
         table: table(peer_capacity),
+        index: http_wire.field_index.empty(),
         capacity: order.min(capacity, peer_capacity),
         peer_known: 0,
         blocked_limit: blocked_limit,
@@ -407,7 +444,6 @@ fn write_insert(
     f: Field,
     static_name: Option[u64],
     dynamic_name: Option[u64],
-    huffman: bool,
     mut instructions: Bytes,
 ) {
     if let Some(i) = static_name {
@@ -415,9 +451,9 @@ fn write_insert(
     } else if let Some(i) = dynamic_name {
         http_wire.field_coding.write_prefixed(i, 6, 0x80, mut instructions)
     } else {
-        write_literal(f.name, 5, 0x40, 0x20, huffman, mut instructions)
+        write_string(f.name, 5, 0x40, 0x20, mut instructions)
     }
-    write_literal(f.value, 7, 0, 0x80, huffman, mut instructions)
+    write_string(f.value, 7, 0, 0x80, mut instructions)
 }
 
 fn write_field_prefix(required: u64, base: u64, capacity: u64, mut out: Bytes) {
@@ -437,24 +473,52 @@ fn write_index(base: u64, index: u64, mut out: Bytes) {
     }
 }
 
-fn find_dynamic(t: Table, f: Field) -> (Option[u64], Option[u64]) noalloc {
-    let mut name: Option[u64] = None
-    let mut i = t.len
-    let first = t.inserts - i
-    while i > 0 {
-        i -= 1
-        if let Some(entry) = table_entry(t, first + i) {
-            if entry.name == f.name {
-                if entry.value == f.value {
-                    return (Some(first + i), name)
-                }
-                if name == None {
-                    name = Some(t.inserts - (first + i) - 1)
-                }
+/// The newest entry holding exactly f, by absolute index.
+fn find_field(e: Encoder, field_hash: u64, f: Field) -> Option[u64] noalloc {
+    let mut walk = http_wire.field_index.matching(e.index, field_hash)
+    loop {
+        let Some(newer) = http_wire.field_index.candidate(e.index, mut walk, e.table.len) else {
+            return None
+        }
+        let absolute = e.table.inserts - 1 - newer
+        if let Some(entry) = table_entry(e.table, absolute) {
+            if entry.field.value == f.value && entry.field.name == f.name {
+                return Some(absolute)
             }
         }
     }
-    (None, name)
+}
+
+/// How many entries are newer than the newest one of this name.
+fn find_name(e: Encoder, name_hash: u64, name: Bytes) -> Option[u64] noalloc {
+    let mut walk = http_wire.field_index.named(e.index, name_hash)
+    loop {
+        let Some(newer) = http_wire.field_index.candidate(e.index, mut walk, e.table.len) else {
+            return None
+        }
+        if let Some(entry) = table_entry(e.table, e.table.inserts - 1 - newer) {
+            if entry.field.name == name {
+                return Some(newer)
+            }
+        }
+    }
+}
+
+/// Files the entry just inserted. A grown table gets a new index.
+fn index_newest(mut e: Encoder, name_hash: u64, field_hash: u64) {
+    let slots = list.len(e.table.entries)
+    if http_wire.field_index.room(e.index) == slots {
+        http_wire.field_index.file(mut e.index, name_hash, field_hash)
+        return
+    }
+    e.index = http_wire.field_index.sized(slots)
+    for absolute in e.table.inserts - e.table.len .. e.table.inserts {
+        if let Some(entry) = table_entry(e.table, absolute) {
+            let named = http_wire.field_index.hash(0, entry.field.name)
+            let whole = http_wire.field_index.hash(named, entry.field.value)
+            http_wire.field_index.file(mut e.index, named, whole)
+        }
+    }
 }
 
 /// The oldest reference pins itself and every newer entry in this FIFO table.
@@ -478,7 +542,7 @@ fn fits_after_eviction(t: Table, capacity: u64, size: u64, protected: u64) -> bo
             return false
         }
         if let Some(entry) = table_entry(t, first + i) {
-            used -= field_size(entry)
+            used -= field_size(entry.field)
         }
         i += 1
     }
@@ -515,7 +579,7 @@ pkg fn encode_headed(
     if e.capacity < FIELD_OVERHEAD {
         encode_section(head, mut out)
         for f in fields {
-            write_static_field(f, true, mut out)
+            write_static_field(f, mut out)
         }
         return Ok(false)
     }
@@ -551,14 +615,22 @@ fn encode_lines(
     let references = list.len(e.pending) < e.pending_limit
     let protected = protected_insert(e)
     for f in fields {
-        let (exact, name) = find_static(f.name, f.value)
-        let mut index: Option[u64] = None
-        if references && !sensitive(f.name) && exact == None {
-            let (existing, dynamic_name) = find_dynamic(e.table, f)
-            index = existing
-            // Paths commonly have unique or request-specific values.
-            if index == None
-                && f.name != string.as_bytes(":path")
+        // Paths commonly have unique or request-specific values: they never enter the table.
+        if !references || f.name == string.as_bytes(":path") {
+            write_static_field(f, mut lines.out)
+            continue
+        }
+        let name_hash = http_wire.field_index.hash(0, f.name)
+        let field_hash = http_wire.field_index.hash(name_hash, f.value)
+        // Only a field that is neither sensitive nor an exact static match is ever inserted.
+        let mut index = find_field(e, field_hash, f)
+        let mut static_match: (Option[u64], Option[u64]) = (None, None)
+        let mut never = false
+        if index == None {
+            static_match = find_static(f.name, f.value)
+            never = sensitive(f.name)
+            if !never
+                && static_match.0 == None
                 && fits_after_eviction(
                     e.table,
                     e.capacity,
@@ -569,10 +641,17 @@ fn encode_lines(
                     http_wire.field_coding.write_prefixed(e.capacity, 5, 0x20, mut instructions)
                     e.table.capacity = e.capacity
                 }
-                write_insert(f, name, dynamic_name, true, mut instructions)
+                let dynamic_name = match static_match.1 {
+                    Some(_) => None,
+                    None => find_name(e, name_hash, f.name),
+                }
+                write_insert(f, static_match.1, dynamic_name, mut instructions)
                 index = Some(e.table.inserts)
-                insert(mut e.table, clone(f))?
+                insert(mut e.table, clone(f), false)?
+                index_newest(mut e, name_hash, field_hash)
             }
+        } else if !blocking && option.unwrap(index) >= e.peer_known {
+            static_match = find_static(f.name, f.value)
         }
         if let Some(i) = index {
             if i < e.peer_known || blocking {
@@ -582,7 +661,7 @@ fn encode_lines(
                 continue
             }
         }
-        write_static_field(f, true, mut lines.out)
+        write_matched_field(f, static_match, never, mut lines.out)
     }
     Ok(())
 }
