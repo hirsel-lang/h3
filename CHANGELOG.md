@@ -1,5 +1,9 @@
 # Changelog
 
+## h3 2.0.5 and h3_server 1.0.7
+
+The tests compare the QPACK static table with RFC 9204 Appendix A. Behavior is unchanged.
+
 ## h3 2.0.4 and h3_server 1.0.6
 
 - One `read_data` call goes on through every DATA frame that has arrived and fits, instead of stopping at the end of each frame. Events, limits and flow control stay the same.

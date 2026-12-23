@@ -1,6 +1,6 @@
 pkg_v1.Package(
     name: "hirsel.ai/h3_server",
-    version: "1.0.6",
+    version: "1.0.7",
     min_hirsel: "0.6.0",
     description: Some("HTTP/3 server groups with one bounded unit per QUIC-steered socket."),
     topics: Some(["http3", "quic", "server", "networking"]),
