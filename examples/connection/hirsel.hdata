@@ -11,7 +11,7 @@ pkg_v1.Package(
             "h3",
             Path(
                 package: "hirsel.ai/h3",
-                major: 1,
+                major: 2,
                 path: "../..",
                 authority: [Net, Clock, Random, Secret],
             ),

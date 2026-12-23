@@ -2,7 +2,7 @@ pkg_v1.Workspace(
     members: ["server", "examples/connection", "bench"],
     root_package: Some(Package(
         name: "hirsel.ai/h3",
-        version: "1.0.37",
+        version: "2.0.0",
         min_hirsel: "0.6.0",
         description: Some(
             "HTTP/3 request streams, bounded QPACK, and extensible HTTP priorities over QUIC.",
