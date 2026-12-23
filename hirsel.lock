@@ -43,8 +43,8 @@ pkg_v1.Lock(
         ("hirsel.ai/quic@1", LockRow(
             kind: Published(
                 version: "1.9.38",
-                root: "sha256:e9b49d7603d354560114298984ef805e65c4c03414bf76c9cd27b363c5f6416e",
-                source: Git(url: "https://github.com/hirsel-lang/quic", rev: "87b7f6780b20b1c07f0de70433b8097b9e3bfbd0"),
+                root: "sha256:026cb248e98a6ac10b71365dd507ac419953f3e6cfde1c511655e4746618b0c9",
+                source: Git(url: "https://github.com/hirsel-lang/quic", rev: "a95648056a92c94b7cfc4a77df803f74ef90915f"),
             ),
             edges: ["hirsel.ai/bitpack@1", "hirsel.ai/multipath@1", "hirsel.ai/path_keys@1", "std@1"],
         )),

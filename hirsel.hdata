@@ -17,6 +17,7 @@ pkg_v1.Package(
         ("stream.hirsel", "stream"),
         ("control.hirsel", "control"),
         ("connection.hirsel", "h3"),
+        ("server.hirsel", "h3"),
     ],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
@@ -55,10 +56,10 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/quic",
                 major: 1,
-                root: "sha256:e9b49d7603d354560114298984ef805e65c4c03414bf76c9cd27b363c5f6416e",
+                root: "sha256:026cb248e98a6ac10b71365dd507ac419953f3e6cfde1c511655e4746618b0c9",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/quic",
-                    rev: "87b7f6780b20b1c07f0de70433b8097b9e3bfbd0",
+                    rev: "a95648056a92c94b7cfc4a77df803f74ef90915f",
                     reference: None,
                     dir: None,
                 ),
@@ -72,10 +73,15 @@ pkg_v1.Package(
             ("qpack_vectors.hirsel", "qpack"),
             ("qpack_http_laws.hirsel", "laws"),
             ("http_laws.hirsel", "laws"),
+            ("server_laws.hirsel", "laws"),
             ("tls_vectors.hirsel", "laws"),
         ],
         root_limit: Some(67108864),
-        grants: [],
+        grants: [
+            Tasks, Clock, Random, Cores(2),
+            Net(UdpBind(cidr: "127.0.0.1/32", first_port: 1024, last_port: 65535)),
+            Net(UdpSend(cidr: "127.0.0.1/32", first_port: 1024, last_port: 65535)),
+        ],
         runs: [],
     )),
 )

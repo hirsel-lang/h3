@@ -1,0 +1,858 @@
+const SECOND: u64 = 1000000000
+
+fn group_limits(units: u64) -> h3.ServerLimits {
+    h3.ServerLimits(
+        units,
+        unit_bytes: 8388608,
+        connections_per_unit: 1,
+        queue_per_unit: 32,
+        startup_ns: 5 * SECOND,
+        drain_ns: 3 * SECOND,
+    )
+}
+
+type Action: cross = Normal | Refuse | WrongAlpn | Wait(Client[Client[()]]) | Lose | Exhaust
+
+type Seed: cross {
+    expected: u64,
+    action: Action
+}
+
+type Local {
+    index: u64,
+    lose: bool,
+    exhaust: bool
+}
+
+fn make_member(take seed: Seed, index: u64) -> Option[(h3.Options, Local)] waits {
+    assert(seed.expected == index)
+    let mut t = transport()
+    let mut lose = false
+    let mut exhaust = false
+    let Seed(action: take action, ..) = take seed
+    match take action {
+        Normal => (),
+        Refuse => return None,
+        WrongAlpn => {
+            t.alpn[0] = "h2"
+        },
+        Exhaust => {
+            exhaust = true
+        },
+        Lose => {
+            lose = true
+        },
+        Wait(take gate) => {
+            let (take tx, take rx): (Client[()], Inbox[()]) = result.unwrap(conn.new(1, bytes 0))
+            result.unwrap(conn.send(gate, take tx))
+            result.unwrap(conn.receive(rx))
+        },
+    }
+    Some((h3.options(take t), Local(index, lose, exhaust)))
+}
+
+fn answer_request(
+    mut state: Local,
+    c: quic.ConnectionHandle,
+    mut h: h3.Connection,
+    mut e: quic.Endpoint,
+    event: h3.Event,
+) -> Result[(), h3.Error] waits {
+    match event {
+        Requested(id, r) => {
+            if state.exhaust {
+                let huge: Bytes = list.with_capacity(16777216)
+                fail("handler exceeded unit budget")
+            }
+            if state.lose {
+                fail("handler terminated")
+            }
+            if r.path == Some(b"/close") {
+                quic.close(mut e, c, wire.H3_NO_ERROR, b"")
+                return Ok(())
+            }
+            if r.path == Some(b"/wait") {
+                h3.respond(mut h, mut e, id, 103, list.new(), false)?
+            }
+        },
+        Finished(id) => {
+            h3.respond(mut h, mut e, id, int.narrow(200 + state.index), list.new(), true)?
+            h3.release(mut h, mut e, id)?
+        },
+        Cancelled(id, _) => h3.release(mut h, mut e, id)?,
+        _ => (),
+    }
+    Ok(())
+}
+
+type Job: send {
+    group: h3.Group,
+    err: Stderr,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+    control: h3.Control,
+    seeds: List[Seed]
+}
+
+fn run_group(take job: Job) -> Result[(), h3.ServerError] waits {
+    let Job(
+        group: take group,
+        err,
+        clock,
+        tasks,
+        random,
+        control: take control,
+        seeds: take seeds,
+    ) = take job
+    h3.serve(
+        take group,
+        clock,
+        tasks,
+        err,
+        random,
+        identity(),
+        take control,
+        take seeds,
+        make_member,
+        answer_request,
+    )
+}
+
+type Running {
+    address: Addr,
+    ready: Receiver[()],
+    stop: Sender[Until],
+    server: Task[Result[(), h3.ServerError]]
+}
+
+fn discard() -> Stderr {
+    let (err, _) = provide.stderr(bytes 0, None)
+    err
+}
+
+fn launch(
+    err: Stderr,
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+    limits: h3.ServerLimits,
+    take last: Action,
+    take placement: Option[Cores],
+) -> Running waits {
+    let group = result.unwrap(h3.bind(n, std.net.localhost(0), limits))
+    let address = h3.local_addr(group)
+    let (take ready, take started): (Sender[()], Receiver[()]) = channel.new(1)
+    let (take shutdown, take stop): (Sender[Until], Receiver[Until]) = channel.new(1)
+    let control = h3.Control(cores: take placement, ready: take ready, stop: take stop)
+    let mut seeds: List[Seed] = list.with_capacity(limits.units)
+    for i in 0u64 .. (limits.units - 1) {
+        list.push(mut seeds, Seed(expected: i, action: Normal))
+    }
+    list.push(mut seeds, Seed(expected: limits.units - 1, action: take last))
+    let job = Job(
+        group: take group,
+        err,
+        clock,
+        tasks,
+        random,
+        control: take control,
+        seeds: take seeds,
+    )
+    let server = task.spawn(tasks, bytes 25165824, take job, run_group)
+    Running(address, ready: take started, stop: take shutdown, server: take server)
+}
+
+fn reclaim(take target: (Net, Addr)) -> bool waits {
+    let (n, address) = target
+    match h3.bind(n, address, group_limits(2)) {
+        Ok(take group) => h3.local_addr(group) == address,
+        Error(Network(InUse)) => false,
+        Error(_) => fail("unexpected bind refusal after shutdown"),
+    }
+}
+
+/// NET-16 retires a member on the intake's next turn. NET-17 permits InUse
+/// until the kernel has released the last poll reference.
+fn rebind(n: Net, tasks: Tasks, clock: Clock, address: Addr) waits {
+    let until = host.mono_ns(clock) + SECOND
+    while host.mono_ns(clock) < until {
+        if result.unwrap(task.join(task.spawn(tasks, bytes 1048576, (n, address), reclaim))) {
+            return
+        }
+    }
+    fail("group retained its port after shutdown")
+}
+
+@test
+fn server_waits_for_last_factory(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+) -> Result[(), ()] waits {
+    let (
+        take tx,
+        take rx,
+    ): (Client[Client[()]], Inbox[Client[()]]) = result.unwrap(conn.new(1, bytes 0))
+    let Running(
+        address,
+        ready: take ready,
+        stop: take stop,
+        server: take server,
+    ) = launch(discard(), n, clock, tasks, random, group_limits(2), Wait(take tx), None)
+    let gate = result.unwrap(conn.receive(rx))
+    let Error(Empty) = channel.try_receive(ready) else {
+        fail("early ready")
+    }
+    result.unwrap(conn.send(gate, ()))
+    result.unwrap(channel.receive(ready))
+    result.unwrap(channel.send(stop, Never))
+    result.unwrap(result.unwrap(task.join(take server)))
+    let Error(Closed) = channel.try_receive(ready) else {
+        fail("extra ready")
+    }
+    rebind(n, tasks, clock, address)
+    Ok(())
+}
+
+@test
+fn server_rolls_back_partial_group(
+    reserved: Cores,
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+) -> Result[(), ()] waits {
+    for i in 0u64 .. 3 {
+        let act: Action = if i == 0 {
+            Refuse
+        } else if i == 1 {
+            WrongAlpn
+        } else {
+            Normal
+        }
+        let count = if i == 2 {
+            1u32
+        } else {
+            2u32
+        }
+        let Running(
+            address,
+            ready: take ready,
+            stop: _,
+            server: take server,
+        ) = launch(
+            discard(),
+            n,
+            clock,
+            tasks,
+            random,
+            group_limits(2),
+            take act,
+            Some(result.unwrap(cores.split(reserved, count))),
+        )
+        let Error(Closed(_)) = channel.receive(ready) else {
+            fail("refused member went online")
+        }
+        match result.unwrap(task.join(take server)) {
+            Error(Startup) if i < 2 => (),
+            Error(NoRoom) if i == 2 => (),
+            _ => fail("expected a refusal for the second member"),
+        }
+        assert(cores.available(reserved) == 2)
+        rebind(n, tasks, clock, address)
+    }
+    Ok(())
+}
+
+type Peer {
+    side: Side,
+    socket: UdpSocket,
+    clock: Clock,
+    until: u64
+}
+
+/// NET-16 selects one of two members by the DCID field or the low bit of FNV-1a.
+fn target(initial: Bytes) -> u64 {
+    let member: u16 = list.word_be(initial, 7)
+    if member < 2 {
+        return int.widen(member)
+    }
+    let mut bit = 1u64
+    for b in list.slice(initial, 6, 6 + int.widen(initial[5])) {
+        bit = bit ^ (int.widen(b) & 1)
+    }
+    bit
+}
+
+fn peer_socket(n: Net) -> UdpSocket waits {
+    let opts = UdpOptions(
+        slots: 32,
+        slot_bytes: 1536,
+        recv_bytes: 0,
+        send_bytes: 0,
+        busy_poll_us: 0,
+        stamps: None,
+    )
+    result.unwrap(host.udp_open(n, false, opts))
+}
+
+fn dial(n: Net, clock: Clock, address: Addr, index: u64, base: u64) -> Peer waits {
+    let mut socket = peer_socket(n)
+    let until = host.mono_ns(clock) + 5 * SECOND
+    for seed in base .. (base + 32) {
+        let mut e = result.unwrap(quic.endpoint(provide.random(seed), config(), list.new()))
+        let mut pins: List[quic.handshake.Pin] = list.with_capacity(1)
+        list.push(mut pins, Cert(old_digest()))
+        let now = host.mono_ns(clock)
+        let _ = result
+            .unwrap(quic.connect(mut e, now, address, "server", take pins, None, transport()))
+        let mut wire: Bytes = list.with_capacity(1536)
+        let mut output: List[quic.Output] = list.with_capacity(2)
+        let _ = quic.poll(mut e, mut wire, mut output, now)
+        if target(wire) != index {
+            continue
+        }
+        let mut tx: List[UdpTx] = list.with_capacity(1)
+        list.push(mut tx, UdpTx(to: address, at: 0, len: list.len(wire), ecn: 0, dscp: 0))
+        assert(result.unwrap(host.udp_send(mut socket, wire, tx, At(clock, until))) == 1)
+        quic.committed(mut e, now, 1)
+        return Peer(side: init_side(take e), socket: take socket, clock, until)
+    }
+    fail("no Initial for member")
+}
+
+fn turn(mut peer: Peer) waits {
+    let now = host.mono_ns(peer.clock)
+    if now >= peer.until {
+        fail("peer deadline")
+    }
+    list.clear(mut peer.side.raw)
+    result
+        .unwrap(quic.drive(
+        mut peer.side.q,
+        peer.clock,
+        mut peer.socket,
+        mut peer.side.raw,
+        order.min(peer.until, now + 10000000),
+    ))
+    for ev in peer.side.raw {
+        if let Connected(c: c, alpn: alpn) = ev {
+            assert(alpn == "h3")
+            peer.side.handle = Some(c)
+        }
+    }
+    if peer.side.handle != None && option.is_none(peer.side.h) {
+        connected(mut peer.side, true)
+    }
+    if let Some(mut h) = peer.side.h {
+        result.unwrap(h3.receive(mut h, mut peer.side.q, peer.side.raw, mut peer.side.events))
+    }
+}
+
+fn online(n: Net, clock: Clock, address: Addr, index: u64) -> Peer waits {
+    let mut peer = dial(n, clock, address, index, 40)
+    while peer.side.handle == None {
+        turn(mut peer)
+        for ev in peer.side.raw {
+            if let Closed(..) = ev {
+                fail("connection refused")
+            }
+        }
+    }
+    take peer
+}
+
+fn response(mut peer: Peer, stream: quic.StreamId, status: u16) waits {
+    loop {
+        turn(mut peer)
+        for ev in peer.side.events {
+            if let Responded(id, head) = ev {
+                if id == stream {
+                    assert(head.status == status)
+                    return
+                }
+            }
+        }
+    }
+}
+
+fn wait_request(mut peer: Peer) -> quic.StreamId waits {
+    let mut fields = get()
+    fields[3] = f(b":path", b"/wait")
+    let id = client_request(mut peer.side, fields, false)
+    loop {
+        turn(mut peer)
+        for ev in peer.side.events {
+            if let Informational(s, head) = ev {
+                assert(s == id && head.status == 103)
+                return id
+            }
+        }
+    }
+}
+
+fn finish_peer(mut peer: Peer, cutoff: u64) waits {
+    let mut goaways: List[u64] = list.new()
+    loop {
+        turn(mut peer)
+        for event in peer.side.raw {
+            if let Closed(_, Application(code: code)) = event {
+                assert(code == wire.H3_NO_ERROR)
+                for ev in peer.side.events {
+                    if let Goaway(n) = ev {
+                        list.push(mut goaways, n)
+                    }
+                }
+                assert(goaways == list_u2(0x3ffffffffffffffcu64, cutoff))
+                return
+            }
+        }
+    }
+}
+
+@test
+fn server_wakes_for_an_unacked_reply_and_an_idle_sibling(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+    reserved: Cores,
+) -> Result[(), ()] waits {
+    let Running(
+        address,
+        ready: take ready,
+        stop: take stop,
+        server: take server,
+    ) = launch(
+        discard(),
+        n,
+        clock,
+        tasks,
+        random,
+        group_limits(2),
+        Normal,
+        Some(result.unwrap(cores.split(reserved, 2))),
+    )
+    result.unwrap(channel.receive(ready))
+    let mut peer = online(n, clock, address, 1)
+    let id = client_get(mut peer.side)
+    response(mut peer, id, 201)
+    // Keep the ACK in the client. A later probe must arrive without another client turn.
+    let mut buf: Bytes = list.with_capacity(8192)
+    let mut packets: List[UdpPacket] = list.with_capacity(8)
+    let after = host.mono_ns(clock) + 20000000
+    loop {
+        list.clear(mut buf)
+        list.clear(mut packets)
+        let count = result
+            .unwrap(host.udp_recv(mut peer.socket, mut buf, mut packets, At(clock, peer.until)))
+        assert(count > 0)
+        let UdpPacket(peer: from, len, truncated, ..) = packets[0]
+        assert(from == address && !truncated)
+        if host.mono_ns(clock) >= after {
+            assert(len > 16 && (buf[0] & 128) == 0)
+            break
+        }
+    }
+    result.unwrap(channel.send(stop, Never))
+    finish_peer(mut peer, 4)
+    result.unwrap(result.unwrap(task.join(take server)))
+    assert(cores.available(reserved) == 2)
+    rebind(n, tasks, clock, address)
+    Ok(())
+}
+
+@test
+fn server_wakes_parked_members_for_packets_connections_and_shutdown(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+    reserved: Cores,
+) -> Result[(), ()] waits {
+    let Running(
+        address,
+        ready: take ready,
+        stop: take stop,
+        server: take server,
+    ) = launch(
+        discard(),
+        n,
+        clock,
+        tasks,
+        random,
+        group_limits(2),
+        Normal,
+        Some(result.unwrap(cores.split(reserved, 2))),
+    )
+    result.unwrap(channel.receive(ready))
+    let mut socket = peer_socket(n)
+    let mut packet: Bytes = list.with_capacity(1200)
+    list.append(mut packet, b"\xc0\x0a\x0a\x0a\x0a\x08a\x00\x01bcdef\x03xyz")
+    list.fill(mut packet, 1200 - list.len(packet), 0)
+    assert(target(packet) == 1)
+    let mut tx: List[UdpTx] = list.with_capacity(1)
+    list.push(mut tx, UdpTx(to: address, at: 0, len: 1200, ecn: 0, dscp: 0))
+    let mut buf: Bytes = list.with_capacity(1536)
+    let mut packets: List[UdpPacket] = list.with_capacity(1)
+    let quiet = SECOND / 20
+    let budget = SECOND / 4
+    host.sleep_until(clock, host.mono_ns(clock) + quiet)
+    let by = At(clock, host.mono_ns(clock) + budget)
+    assert(result.unwrap(host.udp_send(mut socket, packet, tx, by)) == 1)
+    assert(result.unwrap(host.udp_recv(mut socket, mut buf, mut packets, by)) == 1)
+    let UdpPacket(peer: from, truncated, ..) = packets[0]
+    assert(from == address && !truncated)
+    assert(buf == b"\xc0\x00\x00\x00\x00\x03xyz\x08a\x00\x01bcdef\x00\x00\x00\x01")
+
+    host.sleep_until(clock, host.mono_ns(clock) + quiet)
+    let connect_by = host.mono_ns(clock) + budget
+    let mut peer = online(n, clock, address, 1)
+    let id = client_get(mut peer.side)
+    response(mut peer, id, 201)
+    assert(host.mono_ns(clock) < connect_by)
+
+    // Member zero has never received a datagram.
+    let stop_by = host.mono_ns(clock) + budget
+    result.unwrap(channel.send(stop, At(clock, stop_by)))
+    finish_peer(mut peer, 4)
+    result.unwrap(result.unwrap(task.join(take server)))
+    assert(host.mono_ns(clock) < stop_by && cores.available(reserved) == 2)
+    rebind(n, tasks, clock, address)
+    Ok(())
+}
+
+@test
+fn server_keeps_the_owner_when_full(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+) -> Result[(), ()] waits {
+    let Running(
+        address,
+        ready: take ready,
+        stop: take stop,
+        server: take server,
+    ) = launch(discard(), n, clock, tasks, random, group_limits(2), Normal, None)
+    result.unwrap(channel.receive(ready))
+    let mut first = online(n, clock, address, 0)
+    let mut excess = dial(n, clock, address, 0, 100)
+    let mut refused = false
+    while !refused {
+        turn(mut excess)
+        assert(excess.side.handle == None)
+        for ev in excess.side.raw {
+            if let Closed(_, Transport(code: 2, ..)) = ev {
+                refused = true
+            }
+        }
+    }
+    let mut second = online(n, clock, address, 1)
+    let a = client_get(mut first.side)
+    let b = client_get(mut second.side)
+    response(mut first, a, 200)
+    response(mut second, b, 201)
+    result.unwrap(channel.send(stop, Never))
+    finish_peer(mut first, 4)
+    finish_peer(mut second, 4)
+    result.unwrap(result.unwrap(task.join(take server)))
+    rebind(n, tasks, clock, address)
+    Ok(())
+}
+
+@test
+fn server_drains_after_quic_retires_a_handle(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+) -> Result[(), ()] waits {
+    let Running(
+        address,
+        ready: take ready,
+        stop: take stop,
+        server: take server,
+    ) = launch(discard(), n, clock, tasks, random, group_limits(2), Normal, None)
+    result.unwrap(channel.receive(ready))
+    let mut live = online(n, clock, address, 0)
+    let id = client_get(mut live.side)
+    response(mut live, id, 200)
+    let mut gone = online(n, clock, address, 1)
+    let mut fields = get()
+    fields[3] = f(b":path", b"/close")
+    let _ = client_request(mut gone.side, fields, false)
+    let mut closed = false
+    while !closed {
+        turn(mut gone)
+        for event in gone.side.raw {
+            if let Closed(_, Application(code: code)) = event {
+                assert(code == wire.H3_NO_ERROR)
+                closed = true
+            }
+        }
+    }
+    result.unwrap(channel.send(stop, Never))
+    finish_peer(mut live, 4)
+    result.unwrap(result.unwrap(task.join(take server)))
+    rebind(n, tasks, clock, address)
+    Ok(())
+}
+
+@test
+fn server_drains_an_accepted_request_after_both_goaways(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+) -> Result[(), ()] waits {
+    let Running(
+        address,
+        ready: take ready,
+        stop: take stop,
+        server: take server,
+    ) = launch(discard(), n, clock, tasks, random, group_limits(2), Normal, None)
+    result.unwrap(channel.receive(ready))
+    let mut peer = online(n, clock, address, 1)
+    let id = wait_request(mut peer)
+    result.unwrap(channel.send(stop, Never))
+    let mut phases = 0u64
+    while phases < 2 {
+        turn(mut peer)
+        let mut seen = 0u64
+        for event in peer.side.events {
+            if let Goaway(value) = event {
+                assert(
+                    value
+                        == if seen == 0 {
+                            0x3ffffffffffffffcu64
+                        } else {
+                            4u64
+                        },
+                )
+                seen += 1
+            }
+        }
+        assert(seen <= phases + 1)
+        phases = seen
+    }
+    raw_send(mut peer.side, id, b"", true)
+    response(mut peer, id, 201)
+    finish_peer(mut peer, 4)
+    result.unwrap(result.unwrap(task.join(take server)))
+    rebind(n, tasks, clock, address)
+    Ok(())
+}
+
+@test
+fn server_handler_failure_reports_only_kind_site_and_budget(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+) -> Result[(), ()] waits {
+    for budget in [false, true] {
+        let (err, take capture) = std.sim.io.start_capture_stderr(tasks, bytes 16384, 4096, None)
+        let action: Action = if budget {
+            Exhaust
+        } else {
+            Lose
+        }
+        let Running(
+            address,
+            ready: take ready,
+            stop: _,
+            server: take server,
+        ) = launch(err, n, clock, tasks, random, group_limits(1), take action, None)
+        result.unwrap(channel.receive(ready))
+        let mut peer = online(n, clock, address, 0)
+        let _ = client_get(mut peer.side)
+        turn(mut peer)
+        let Ok(Error(UnitLost)) = task.join(take server) else {
+            fail("expected lost member")
+        }
+        let log = result.unwrap(string.from_utf8(result.unwrap(task.join(take capture))))
+        let line = option.unwrap(std.string.strip_suffix(log, "\n"))
+        let why = option
+            .unwrap(std.string.strip_prefix(line, "HTTP/3 handler status=UNIT_LOST reason="))
+        if budget {
+            let details = option.unwrap(std.string.strip_prefix(why, "Capacity@"))
+            let (
+                site,
+                left,
+            ) = option
+                .unwrap(std.string.split_once(
+                details,
+                " knob=unit_bytes limit=8388608 amount=16777216 available=",
+            ))
+            let _: u64 = result.unwrap(int.parse(site))
+            let available: u64 = result.unwrap(int.parse(left))
+            assert(available < 8388608)
+        } else {
+            let site = option.unwrap(std.string.strip_prefix(why, "Fail@"))
+            let _: u64 = result.unwrap(int.parse(site))
+        }
+    }
+    Ok(())
+}
+
+@test
+fn server_lost_member_drains_its_sibling(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+) -> Result[(), ()] waits {
+    let Running(
+        address,
+        ready: take ready,
+        stop: _,
+        server: take server,
+    ) = launch(discard(), n, clock, tasks, random, group_limits(2), Lose, None)
+    result.unwrap(channel.receive(ready))
+    let mut first = online(n, clock, address, 0)
+    let id = client_get(mut first.side)
+    response(mut first, id, 200)
+    let mut lost = online(n, clock, address, 1)
+    let _ = client_get(mut lost.side)
+    turn(mut lost)
+    finish_peer(mut first, 4)
+    let Ok(Error(UnitLost)) = task.join(take server) else {
+        fail("lost worker did not fail the group")
+    }
+    rebind(n, tasks, clock, address)
+    Ok(())
+}
+
+@test
+fn server_deadlines_reclaim_stalled_exchanges(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+    reserved: Cores,
+) -> Result[(), ()] waits {
+    for use_cap in [true, false] {
+        let mut limits = group_limits(1)
+        limits.drain_ns = if use_cap {
+            100000000u64
+        } else {
+            60 * SECOND
+        }
+        let Running(
+            address,
+            ready: take ready,
+            stop: take stop,
+            server: take server,
+        ) = launch(
+            discard(),
+            n,
+            clock,
+            tasks,
+            random,
+            limits,
+            Normal,
+            Some(result.unwrap(cores.split(reserved, 1))),
+        )
+        result.unwrap(channel.receive(ready))
+        let mut peer = online(n, clock, address, 0)
+        let _ = wait_request(mut peer)
+        let start = host.mono_ns(clock)
+        let until: Until = if use_cap {
+            Never
+        } else {
+            At(clock, start + 100000000)
+        }
+        result.unwrap(channel.send(stop, until))
+        let Ok(Error(Timeout)) = task.join(take server) else {
+            fail("stalled request was not bounded by the drain deadline")
+        }
+        let elapsed = host.mono_ns(clock) - start
+        assert(elapsed >= 100000000 && elapsed < 5 * SECOND)
+        assert(cores.available(reserved) == 2)
+        rebind(n, tasks, clock, address)
+    }
+    Ok(())
+}
+
+@test
+fn server_startup_deadline_cancels_the_factory(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+) -> Result[(), ()] waits {
+    let (
+        take tx,
+        take rx,
+    ): (Client[Client[()]], Inbox[Client[()]]) = result.unwrap(conn.new(1, bytes 0))
+    let mut limits = group_limits(2)
+    limits.startup_ns = SECOND
+    let Running(
+        address,
+        ready: take ready,
+        stop: _,
+        server: take server,
+    ) = launch(discard(), n, clock, tasks, random, limits, Wait(take tx), None)
+    let gate = result.unwrap(conn.receive(rx))
+    let Error(Closed(_)) = channel.receive(ready) else {
+        fail("startup timeout reported ready")
+    }
+    let Ok(Error(Timeout)) = task.join(take server) else {
+        fail("unbounded startup")
+    }
+    let Error(Closed(_)) = conn.try_send(gate, ()) else {
+        fail("factory survived rollback")
+    }
+    rebind(n, tasks, clock, address)
+    Ok(())
+}
+
+@test
+fn server_refuses_a_mismatched_signer_before_ready(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+) -> Result[(), ()] waits {
+    let group = result.unwrap(h3.bind(n, std.net.localhost(0), group_limits(2)))
+    let address = h3.local_addr(group)
+    let (take ready, take started): (Sender[()], Receiver[()]) = channel.new(1)
+    let (take shutdown, take stop): (Sender[Until], Receiver[Until]) = channel.new(1)
+    let control = h3.Control(cores: None, ready: take ready, stop: take stop)
+    let mut seeds: List[Seed] = list.with_capacity(2)
+    for i in 0u64 .. 2 {
+        list.push(mut seeds, Seed(expected: i, action: Normal))
+    }
+    let mut point: Bytes = list.with_capacity(65)
+    let signer = result.unwrap(secret.sign_key(P256, random, "tls_serve sign(p256)", mut point))
+    let other = result.unwrap(secret.narrow(signer, "tls_serve"))
+    let mut chain: List[Bytes] = list.with_capacity(1)
+    list.push(mut chain, cert_old())
+    let wrong = quic.handshake.Identity(chain: take chain, key: take other, alg: P256)
+    result.unwrap(channel.send(shutdown, Never))
+    let Error(
+        Identity,
+    ) = h3.serve(
+        take group,
+        clock,
+        tasks,
+        discard(),
+        random,
+        take wrong,
+        take control,
+        take seeds,
+        make_member,
+        answer_request,
+    ) else {
+        fail("wrong signing key accepted")
+    }
+    let Error(Closed(_)) = channel.receive(started) else {
+        fail("wrong certificate went live")
+    }
+    rebind(n, tasks, clock, address)
+    Ok(())
+}

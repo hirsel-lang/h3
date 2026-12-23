@@ -1,0 +1,695 @@
+/// queue_per_unit counts datagram slots, connections_per_unit includes handshakes.
+pub type ServerLimits: cross {
+    units: u64,
+    unit_bytes: u64,
+    connections_per_unit: u64,
+    queue_per_unit: u64,
+    startup_ns: u64,
+    drain_ns: u64
+}
+
+pub type Control: send {
+    cores: Option[Cores],
+    ready: Sender[()],
+    stop: Receiver[Until]
+}
+
+pub type Options {
+    transport: quic.TransportConfig,
+    http: Limits,
+    retry: quic.Retry,
+    ack: quic.AckPolicy,
+    path: quic.PathPolicy,
+    cid: quic.CidPolicy,
+    max_mtu: u16
+}
+
+pub fn options(take transport: quic.TransportConfig) -> Options {
+    Options(
+        transport: take transport,
+        http: defaults(),
+        retry: quic.retry_defaults(Never),
+        ack: quic.ack_defaults(),
+        path: quic.path_defaults(),
+        cid: quic.cid_defaults(),
+        max_mtu: 1452,
+    )
+}
+
+pub type ServerError =
+    InvalidLimits
+    | Identity
+    | Network(NetError)
+    | NoRoom
+    | Startup
+    | UnitLost
+    | Timeout
+
+pub opaque type Group: send {
+    limits: ServerLimits,
+    address: Addr,
+    sockets: List[UdpSocket]
+}
+
+pub fn local_addr(group: Group) -> Addr noalloc {
+    group.address
+}
+
+/// Bind once. NET-16 provides the same single socket without steering for one unit.
+pub fn bind(n: Net, address: Addr, limits: ServerLimits) -> Result[Group, ServerError] waits {
+    let slots = limits.queue_per_unit
+    if limits.units == 0
+        || limits.units > 65535
+        || limits.unit_bytes == 0
+        || limits.connections_per_unit == 0
+        || limits.connections_per_unit > 0xffffffff
+        || slots == 0
+        || slots > 32768
+        || slots & (slots - 1) != 0
+        || limits.startup_ns == 0
+        || limits.drain_ns == 0 {
+        return Error(InvalidLimits)
+    }
+    let opts = UdpOptions(
+        slots: int.narrow(slots),
+        slot_bytes: 1536,
+        recv_bytes: 0,
+        send_bytes: 0,
+        busy_poll_us: 0,
+        stamps: None,
+    )
+    let mut sockets: List[UdpSocket] = list.with_capacity(limits.units)
+    let bound = if limits.units == 1 {
+        let (take socket, local) = host.udp_bind(n, address, opts) ?=> Network
+        list.push(mut sockets, take socket)
+        local
+    } else {
+        host.udp_bind_group(n, address, opts, int.narrow(limits.units), Quic, mut sockets)
+            ?=> Network
+    }
+    Ok(Group(limits, address: bound, sockets: take sockets))
+}
+
+type Generation: cross {
+    chain: Bytes,
+    key: Secret[Bytes],
+    alg: SignAlg,
+    reset: Secret[Bytes],
+    token: Secret[Bytes]
+}
+
+fn fresh_key(random: Random, policy: String) -> Result[Secret[Bytes], ServerError] {
+    let mut raw: Bytes = list.with_capacity(32)
+    host.random(random, mut raw)
+    Ok(secret.seal(take raw, policy) ?=> |_| NoRoom)
+}
+
+fn generation(id: quic.handshake.Identity, random: Random) -> Result[Generation, ServerError] {
+    if !quic.handshake.identity_fits(id) {
+        return Error(Identity)
+    }
+    let quic.handshake.Identity(chain, key, alg) = id
+    let serving = secret.narrow(key, "tls_serve") ?=> |_| Identity
+    let probe: Bytes = [0; 32]
+    let mut signature: Bytes = list.with_capacity(64)
+    let _ = secret.sign_tls_server_verify(serving, alg, random, probe, mut signature)
+        ?=> |_| Identity
+    let content = std.tls_handshake.verify_content(probe, true)
+    let matches = match (alg, std.x509_key.read(chain[0])) {
+        (P256, P256(point)) => p256.verify(point, content, signature),
+        (Ed25519, Ed25519(point)) => ed25519.verify(point, content, signature),
+        _ => false,
+    }
+    if !matches {
+        return Error(Identity)
+    }
+    let mut encoded: Bytes = list.new()
+    std.codec.encode(std.codec.of(), mut encoded, chain) ?=> |_| Identity
+    Ok(Generation(
+        chain: take encoded,
+        key: take serving,
+        alg,
+        reset: fresh_key(random, "mac")?,
+        token: fresh_key(random, "kdf")?,
+    ))
+}
+
+type Outcome: cross = Drained | Expired | Lost
+
+const ROUND_NS: u64 = 5000000
+
+const QUIET_NS: u64 = 2 * ROUND_NS
+
+type Command: cross = Start | Drain(u64)
+
+type Notice: cross = Online(Client[Command]) | Exited | StopAt(u64)
+
+type Launch[X: cross, S]: cross {
+    socket: UdpSocket,
+    index: u64,
+    limits: ServerLimits,
+    clock: Clock,
+    random: Random,
+    interrupt: Clock,
+    generation: Generation,
+    life: Client[()],
+    events: Client[Notice],
+    seed: X,
+    make: fn(take X, u64) -> Option[(Options, S)] waits,
+    handler: fn(
+        mut S,
+        quic.ConnectionHandle,
+        mut Connection,
+        mut quic.Endpoint,
+        Event,
+    ) -> Result[(), Error] waits
+}
+
+type Watch: send {
+    life: Inbox[()],
+    events: Client[Notice]
+}
+
+// A waiting handler cannot run inside isolate. On unwind, mark the existing
+// exit notification so a failure in the endpoint itself stays distinguishable.
+resource type Lifetime {
+    life: Client[()],
+    in_handler: bool
+} drop(member) {
+    if member.in_handler {
+        let _ = conn.try_send(member.life, ())
+    }
+}
+
+fn watch_unit(take watch: Watch) -> bool waits {
+    let active = result.is_ok(conn.receive(watch.life))
+    let _ = conn.send(watch.events, Exited)
+    active
+}
+
+type Member {
+    unit: Task[Outcome],
+    watcher: Task[bool]
+}
+
+fn report(mut lines: String, mut seen: u64, causes: Causes, limit: u64) {
+    for cause in causes {
+        let (bit, name): (u64, String) = match cause.kind {
+            Overflow => (1, "Overflow"),
+            Bounds => (2, "Bounds"),
+            Division => (4, "Division"),
+            Unwrap => (8, "Unwrap"),
+            Fail(_) => (16, "Fail"),
+            Cancelled => return,
+            Capacity(_) => (32, "Capacity"),
+            OutOfTime(_) => (64, "OutOfTime"),
+            Stack => (128, "Stack"),
+        }
+        if seen & bit != 0 {
+            return
+        }
+        seen = seen | bit
+        string.push(
+            mut lines, "HTTP/3 handler status=UNIT_LOST reason=\(name)@\(site_word(cause.site))",
+        )
+        if let Capacity(cap) = cause.kind {
+            string.push(
+                mut lines, " knob=unit_bytes limit=\(limit) amount=\(cap.requested) available=\(cap.available)",
+            )
+        }
+        string.push_char(mut lines, '\n')
+        return
+    }
+}
+
+fn write_reports(take job: (Stderr, String, Sender[()])) waits {
+    let (err, take lines, take done) = take job
+    let _ = stderr.write(err, lines)
+    let _ = channel.try_send(done, ())
+}
+
+type Stop: send {
+    stop: Receiver[Until],
+    events: Client[Notice]
+}
+
+fn watch_stop(take watch: Stop) waits {
+    if let Ok(until) = channel.receive(watch.stop) {
+        let at = match until {
+            At(_, t) => t,
+            Never => 0xffffffffffffffffu64,
+        }
+        let _ = conn.send(watch.events, StopAt(at))
+    }
+}
+
+fn drain_units(
+    mut units: List[Member],
+    members: List[Client[Command]],
+    mut wake: ClockHand,
+    events: Inbox[Notice],
+    clock: Clock,
+    tasks: Tasks,
+    err: Stderr,
+    limits: ServerLimits,
+) -> Result[(), ServerError] waits {
+    let mut remaining = list.len(units)
+    let mut failed = false
+    let until = match conn.receive(events) {
+        Ok(StopAt(at)) => at,
+        Ok(Exited) => {
+            remaining -= 1
+            failed = true
+            0xffffffffffffffffu64
+        },
+        _ => return Error(UnitLost),
+    }
+    let deadline = order.min(until, int.saturating_add(host.mono_ns(clock), limits.drain_ns))
+    for member in members {
+        if let Error(_) = conn.try_send(member, Drain(deadline)) {
+            failed = true
+        }
+    }
+    core.clock.advance_to(mut wake, 1)
+    while remaining > 0 && host.mono_ns(clock) < deadline {
+        match conn.receive_until(events, At(clock, deadline)) {
+            Ok(Exited) => {
+                remaining -= 1
+            },
+            Ok(_) => (),
+            Error(_) => break,
+        }
+    }
+    let mut expired = remaining != 0
+    if expired {
+        for i in 0u64 .. list.len(units) {
+            task.cancel(mut units[i].unit)
+        }
+    }
+    let mut seen = 0u64
+    let mut lines = string.new()
+    while let Some(Member(unit: take unit, watcher: take watcher)) = list.pop(mut units) {
+        let active = task.join(take watcher)
+        match task.join(take unit) {
+            Ok(Drained) => (),
+            Error(Failed(causes)) => {
+                failed = true
+                if let Ok(true) = active {
+                    report(mut lines, mut seen, causes, limits.unit_bytes)
+                }
+            },
+            Ok(Expired) => {
+                expired = true
+            },
+            _ => {
+                failed = true
+            },
+        }
+    }
+    if seen != 0 {
+        let (take done, take ack): (Sender[()], Receiver[()]) = channel.new(1)
+        if let Ok(
+            take writer,
+        ) = task.try_spawn(tasks, bytes 8192, (err, take lines, take done), write_reports) {
+            let _ = channel.receive_until(ack, At(clock, deadline))
+            let _ = std.task.cancel_join(take writer)
+        }
+    }
+    if expired {
+        return Error(Timeout)
+    }
+    if failed {
+        return Error(UnitLost)
+    }
+    Ok(())
+}
+
+/// Each seed moves to the unit owning its socket. A factory refusal aborts startup.
+/// The handler runs in the endpoint loop and owns application state for that unit.
+/// Returning an error closes just this connection. Release completed requests with release.
+pub fn serve[X: cross, S](
+    take group: Group,
+    clock: Clock,
+    tasks: Tasks,
+    err: Stderr,
+    random: Random,
+    take identity: quic.handshake.Identity,
+    take control: Control,
+    take seeds: List[X],
+    make: fn(take X, u64) -> Option[(Options, S)] waits,
+    handler: fn(
+        mut S,
+        quic.ConnectionHandle,
+        mut Connection,
+        mut quic.Endpoint,
+        Event,
+    ) -> Result[(), Error] waits,
+) -> Result[(), ServerError] waits {
+    let Group(limits, sockets: take sockets, ..) = take group
+    if list.len(seeds) != limits.units {
+        return Error(InvalidLimits)
+    }
+    let start_by = int.saturating_add(host.mono_ns(clock), limits.startup_ns)
+    let Control(cores: take placement, ready: take ready, stop: take stop) = take control
+    let material = generation(identity, random)?
+    let notices: Result[
+        (Client[Notice], Inbox[Notice]),
+        Capacity,
+    ] = conn.new(limits.units + 1, bytes 0)
+    let (take tx, take rx) = take notices ?=> |_| NoRoom
+    let mut units: List[Member] = list.with_capacity(limits.units)
+    let mut members: List[Client[Command]] = list.with_capacity(limits.units)
+    let mut pending = take seeds
+    let (interrupt, mut wake) = provide.clock(0, 0)
+    list.reverse(mut pending)
+    for take socket in take sockets {
+        let pair: Result[(Client[()], Inbox[()]), Capacity] = conn.new(1, bytes 0)
+        let (take life, take ended) = take pair ?=> |_| NoRoom
+        let watch = Watch(life: take ended, events: conn.client(tx))
+        let watcher = task.try_spawn(tasks, bytes 8192, take watch, watch_unit) ?=> |_| NoRoom
+        let launch = Launch(
+            socket: take socket,
+            index: list.len(units),
+            limits,
+            clock,
+            random,
+            interrupt,
+            generation: Generation(
+                chain: clone(material.chain),
+                key: secret.share(material.key),
+                alg: material.alg,
+                reset: secret.share(material.reset),
+                token: secret.share(material.token),
+            ),
+            life: take life,
+            events: conn.client(tx),
+            seed: option.unwrap(list.pop(mut pending)),
+            make,
+            handler,
+        )
+        let run: fn(take Launch[X, S]) -> Outcome waits = run_member
+        let child = match placement {
+            None => task.spawn_unit(tasks, bytes limits.unit_bytes, take launch, run),
+            Some(c) => task.spawn_unit_on(tasks, c, bytes limits.unit_bytes, take launch, run),
+        }
+        list.push(mut units, Member(unit: take child ?=> |_| NoRoom, watcher: take watcher))
+        match conn.receive_until(rx, At(clock, start_by)) {
+            Ok(Online(take member)) => list.push(mut members, take member),
+            Error(Empty) => return Error(Timeout),
+            _ => return Error(Startup),
+        }
+    }
+    let watch = Stop(stop: take stop, events: conn.client(tx))
+    let forward = task.try_spawn(tasks, bytes 8192, take watch, watch_stop) ?=> |_| NoRoom
+    if host.mono_ns(clock) >= start_by {
+        return Error(Timeout)
+    }
+    channel.try_send(ready, ()) ?=> |_| Startup
+    for member in members {
+        conn.try_send(member, Start) ?=> |_| UnitLost
+    }
+    let result = drain_units(mut units, members, mut wake, rx, clock, tasks, err, limits)
+    let _ = std.task.cancel_join(take forward)
+    take result
+}
+
+type Session {
+    h: Connection,
+    final_sent: bool
+}
+
+type Sessions {
+    live: List[Session],
+    slots: Map[quic.ConnectionHandle, u64]
+}
+
+fn forget(mut sessions: Sessions, at: u64) {
+    let removed = list.swap_remove(mut sessions.live, at)
+    let _ = map.remove(mut sessions.slots, removed.h.handle)
+    if at < list.len(sessions.live) {
+        map.insert(mut sessions.slots, sessions.live[at].h.handle, at)
+    }
+}
+
+fn owner(event: quic.Event) -> quic.ConnectionHandle {
+    match event {
+        Connected(c: c, ..) => c,
+        Opened(c: c, ..) => c,
+        Readable(c: c, ..) => c,
+        EarlyDataRejected(c) => c,
+        Writable(c, _) => c,
+        Acked(c, _) => c,
+        Reset(c: c, ..) => c,
+        Stopped(c: c, ..) => c,
+        Datagram(c: c, ..) => c,
+        DatagramRoomChanged(c: c, ..) => c,
+        Closed(c, _) => c,
+    }
+}
+
+fn dispatch[S](
+    mut sessions: Sessions,
+    mut e: quic.Endpoint,
+    http: Limits,
+    draining: bool,
+    cap: u64,
+    input: List[quic.Event],
+    mut out: List[Event],
+    mut state: S,
+    mut member: Lifetime,
+    handler: fn(
+        mut S,
+        quic.ConnectionHandle,
+        mut Connection,
+        mut quic.Endpoint,
+        Event,
+    ) -> Result[(), Error] waits,
+) waits {
+    for i in 0u64 .. list.len(input) {
+        let c = owner(input[i])
+        if let Connected(alpn: alpn, ..) = input[i] {
+            if draining || alpn != "h3" || list.len(sessions.live) >= cap {
+                quic.close(mut e, c, wire.H3_EXCESSIVE_LOAD, b"")
+                continue
+            }
+            let Ok(take h) = start(mut e, c, false, http) else {
+                quic.close(mut e, c, wire.H3_INTERNAL_ERROR, b"")
+                continue
+            }
+            map.insert(mut sessions.slots, c, list.len(sessions.live))
+            list.push(mut sessions.live, Session(h: take h, final_sent: false))
+            continue
+        }
+        let Some(at) = option.copied(map.get(sessions.slots, c)) else {
+            continue
+        }
+        list.clear(mut out)
+        if let Error(
+            _,
+        ) = receive(mut sessions.live[at].h, mut e, list.slice(input, i, i + 1), mut out) {
+            forget(mut sessions, at)
+            continue
+        }
+        let mut ended = false
+        if let Closed(..) = input[i] {
+            ended = true
+        }
+        for event in out {
+            member.in_handler = true
+            let outcome = handler(mut state, c, mut sessions.live[at].h, mut e, event)
+            member.in_handler = false
+            if let Error(_) = outcome {
+                quic.close(mut e, c, wire.H3_INTERNAL_ERROR, b"")
+                ended = true
+                break
+            }
+        }
+        if ended {
+            forget(mut sessions, at)
+        }
+    }
+}
+
+/// A queued prefix has not yet entered QUIC. Both queues must be clear before
+/// the first GOAWAY is known to have reached the peer (RFC 9114 section 5.2).
+fn advance_shutdown(mut sessions: Sessions, mut e: quic.Endpoint) {
+    let mut at = 0u64
+    while at < list.len(sessions.live) {
+        let c = sessions.live[at].h.handle
+        let control = sessions.live[at].h.local[0]
+        if has_prefix(sessions.live[at].h, control) || quic.stream_held(e, c, control) != 0 {
+            at += 1
+            continue
+        }
+        if !sessions.live[at].final_sent {
+            if let Error(_) = finish_shutdown(mut sessions.live[at].h, mut e) {
+                quic.close(mut e, c, wire.H3_INTERNAL_ERROR, b"")
+                forget(mut sessions, at)
+                continue
+            }
+            sessions.live[at].final_sent = true
+        } else if quiescent(sessions.live[at].h) && !quic.unacknowledged(e, c) {
+            quic.close(mut e, c, wire.H3_NO_ERROR, b"")
+            forget(mut sessions, at)
+            continue
+        }
+        at += 1
+    }
+}
+
+fn run_member[X: cross, S](take launch: Launch[X, S]) -> Outcome waits {
+    let Launch(
+        socket: take bound,
+        index,
+        limits,
+        clock,
+        random,
+        interrupt,
+        generation: take generation,
+        life: take life,
+        events: take events,
+        seed: take seed,
+        make,
+        handler,
+    ) = take launch
+    let Some((take options, take local)) = make(take seed, index) else {
+        return Lost
+    }
+    let Options(transport: take transport, http, retry, ack, path, cid, max_mtu) = take options
+    if list.len(transport.alpn) != 1
+        || transport.alpn[0] != "h3"
+        || transport.max_streams_uni < 3
+        || max_mtu > 1536
+        || !valid_limits(http) {
+        return Lost
+    }
+    let Generation(
+        chain: take encoded,
+        key: take key,
+        alg,
+        reset: take reset,
+        token: take token,
+    ) = take generation
+    let decoded: Result[
+        List[Bytes],
+        std.codec.DecodeError,
+    ] = std.codec.decode(std.codec.of(), encoded)
+    let Ok(take chain) = take decoded else {
+        return Lost
+    }
+    let id = quic.handshake.Identity(chain: take chain, key: take key, alg)
+    let mut profiles: List[quic.ListenerProfile] = list.with_capacity(1)
+    list.push(
+        mut profiles,
+        quic.ListenerProfile(identity: Some(take id), transport: take transport),
+    )
+    let maximum: u32 = int.narrow(limits.connections_per_unit)
+    let config = quic.EndpointConfig(
+        member: int.narrow(index),
+        members: int.narrow(limits.units),
+        cid,
+        max_mtu,
+        retry,
+        ack,
+        path,
+        reset_key: take reset,
+        token_key: take token,
+        limits: quic.EndpointLimits(connections: maximum, unvalidated: maximum, datagram_bytes: 0),
+    )
+    let Ok(take endpoint) = quic.endpoint(random, take config, take profiles) else {
+        return Lost
+    }
+    let mut socket = take bound
+    let mut e = take endpoint
+    let mut state = take local
+    let mut sessions = Sessions(live: list.new(), slots: map.new())
+    let mut input: List[quic.Event] = list.new()
+    let mut out: List[Event] = list.new()
+    let pair: Result[(Client[Command], Inbox[Command]), Capacity] = conn.new(2, bytes 0)
+    let Ok((take tx, take rx)) = take pair else {
+        return Lost
+    }
+    let Ok(take guard) = Lifetime(life: take life, in_handler: false) else {
+        return Lost
+    }
+    let mut member = take guard
+    if let Error(_) = conn.send(events, Online(take tx)) {
+        return Lost
+    }
+    let Ok(Start) = conn.receive(rx) else {
+        return Lost
+    }
+    let mut deadline: Option[u64] = None
+    let mut quiet_at = int.saturating_add(host.mono_ns(clock), QUIET_NS)
+    loop {
+        if let Ok(Drain(at)) = conn.try_receive(rx) {
+            deadline = Some(at)
+            if let Error(_) = quic.set_identity(mut e, "h3", None) {
+                return Lost
+            }
+            for i in 0u64 .. list.len(sessions.live) {
+                // drive can retire the handle before dispatch delivers its pending Closed.
+                match begin_shutdown(mut sessions.live[i].h, mut e) {
+                    Ok(()) | Error(Transport(UnknownConnection)) => (),
+                    Error(_) => return Lost,
+                }
+            }
+        }
+        dispatch(
+            mut sessions,
+            mut e,
+            http,
+            deadline != None,
+            limits.connections_per_unit,
+            input,
+            mut out,
+            mut state,
+            mut member,
+            handler,
+        )
+        let now = host.mono_ns(clock)
+        if !list.is_empty(input) {
+            quiet_at = int.saturating_add(now, QUIET_NS)
+        }
+        list.clear(mut input)
+        let mut wake = int.saturating_add(now, ROUND_NS)
+        if let Some(at) = deadline {
+            if now >= at {
+                return Expired
+            }
+            advance_shutdown(mut sessions, mut e)
+            if list.is_empty(sessions.live) {
+                let sent = quic.drive(mut e, clock, mut socket, mut input, now)
+                return if result.is_ok(sent) {
+                    Drained
+                } else {
+                    Lost
+                }
+            }
+            wake = order.min(at, wake)
+        } else if now >= quiet_at {
+            let step = quic.drive_with_wait(
+                mut e,
+                clock,
+                mut socket,
+                mut input,
+                scoped fn(next: Option[u64]) -> Until {
+                    match next {
+                        Some(at) => At(clock, order.min(at, wake)),
+                        // Drain is queued before the shared clock advances, even if it races this wait.
+                        None => At(interrupt, 1),
+                    }
+                },
+            )
+            if let Error(_) = step {
+                return Lost
+            }
+            quiet_at = int.saturating_add(host.mono_ns(clock), QUIET_NS)
+            continue
+        }
+        if let Error(_) = quic.drive(mut e, clock, mut socket, mut input, wake) {
+            return Lost
+        }
+
+    }
+}

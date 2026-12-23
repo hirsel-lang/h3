@@ -179,6 +179,12 @@ fn forget_prefix(mut h: Connection, id: quic.StreamId) noalloc {
     }
 }
 
+fn valid_limits(limits: Limits) -> bool noalloc {
+    limits.qpack_max_table_capacity <= limits.qpack_table_cap
+        && limits.settings_bytes != 0
+        && limits.encoded_headers_bytes != 0
+}
+
 /// Start HTTP/3 once QUIC emits Connected with ALPN h3. The transport must allow three
 /// unidirectional streams in each direction for the critical streams.
 pub fn start(
@@ -188,9 +194,7 @@ pub fn start(
     limits: Limits,
 ) -> Result[Connection, Error] {
     let capacity = u32_size(limits.qpack_max_table_capacity)
-    if limits.qpack_max_table_capacity > limits.qpack_table_cap
-        || limits.settings_bytes == 0
-        || limits.encoded_headers_bytes == 0 {
+    if !valid_limits(limits) {
         return Error(Configuration)
     }
     let blocked = u32_size(limits.qpack_blocked_streams)
