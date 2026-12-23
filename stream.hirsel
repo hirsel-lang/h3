@@ -60,9 +60,15 @@ pub fn read_more(
     }
 }
 
+/// A frame's type and length take two varints of at most eight bytes.
+const HEAD: u64 = 16
+
 pub opaque type Reader {
-    varint: Bytes,
-    kind: Option[u64],
+    /// HEAD bytes between reads; the last `have` begin the next frame. A read shortens it by the
+    /// count it wants, so QUIC appends no more than that.
+    head: Bytes,
+    have: u8,
+    ended: bool,
     section: Option[Bytes],
     skip: u64,
     data: u64
@@ -75,7 +81,71 @@ pub type Frame = Headers(Bytes) | Data(u64) | Pending | Finished
 /// If an extension has already consumed a frame type while identifying the stream, pass it in
 /// first. The reader stops at frame boundaries and leaves DATA payloads in the QUIC stream.
 pub fn reader(first: Option[u64]) -> Reader {
-    Reader(varint: list.with_capacity(8), kind: first, section: None, skip: 0, data: 0)
+    let mut head: Bytes = list.filled(HEAD, 0)
+    let mut have = 0u64
+    if let Some(kind) = first {
+        have = wire.varint_len(kind)
+        list.truncate(mut head, HEAD - have)
+        wire.write_varint(kind, mut head)
+    }
+    Reader(head: take head, have: int.narrow(have), ended: false, section: None, skip: 0, data: 0)
+}
+
+/// The bytes a frame head takes, as far as those read so far tell.
+fn head_len(r: Reader, have: u64) -> u64 noalloc {
+    if have == 0 {
+        // Every frame has a type and a length, so its first two bytes are always its own.
+        return 2
+    }
+    let at = HEAD - have
+    let kind = quic.codec.varint_wire_len(r.head[at])
+    if have <= kind {
+        return kind + 1
+    }
+    kind + quic.codec.varint_wire_len(r.head[at + kind])
+}
+
+/// Read the next frame's type and length, and nothing past them.
+fn pull_head(
+    mut r: Reader,
+    mut e: quic.Endpoint,
+    c: quic.ConnectionHandle,
+    id: quic.StreamId,
+) -> Result[Option[wire.Head], Fault] {
+    loop {
+        let have: u64 = int.widen(r.have)
+        let need = head_len(r, have)
+        if have == need {
+            r.have = 0
+            return Ok(wire.read_head(r.head, HEAD - need, HEAD))
+        }
+        list.copy_within(mut r.head, HEAD - have, HEAD - need, have)
+        let start = HEAD - need + have
+        list.truncate(mut r.head, start)
+        let read = quic.read(mut e, c, id, mut r.head)
+        let got = list.len(r.head) - start
+        if have + got < need {
+            while list.len(r.head) < HEAD {
+                list.push(mut r.head, 0)
+            }
+            list.copy_within(mut r.head, HEAD - need, HEAD - have - got, have + got)
+        }
+        r.have = int.narrow(have + got)
+        // A reset stream is not a finished one.
+        let Ok(fin) = read else {
+            return Error(StreamFault(wire.H3_REQUEST_INCOMPLETE))
+        }
+        if fin {
+            r.ended = true
+        }
+        if have + got < head_len(r, have + got) && (fin || got == 0) {
+            return if fin && have + got > 0 {
+                Error(ConnectionFault(wire.H3_FRAME_ERROR))
+            } else {
+                Ok(None)
+            }
+        }
+    }
 }
 
 /// RFC 9114 §4.1 and §7.2, and RFC 9218 §7.2.
@@ -108,6 +178,7 @@ pub fn next(
             let ended = read_more(mut e, c, id, mut section)
                 ?=> |_| StreamFault(wire.H3_REQUEST_INCOMPLETE)
             if list.len(section) == list.capacity(section) {
+                r.ended = r.ended || ended
                 return Ok(Headers(take section))
             }
             if ended {
@@ -122,6 +193,7 @@ pub fn next(
                 ?=> |_| StreamFault(wire.H3_REQUEST_INCOMPLETE)
             r.skip -= list.len(discard)
             if r.skip == 0 {
+                r.ended = r.ended || ended
                 continue
             }
             if ended {
@@ -132,29 +204,15 @@ pub fn next(
             }
             continue
         }
-        if r.kind == None {
-            match pull_varint(mut e, c, id, mut r.varint) {
-                Got(kind) => {
-                    r.kind = Some(kind)
-                    list.clear(mut r.varint)
-                },
-                More => return Ok(Pending),
-                Ended => {
-                    if list.len(r.varint) == 0 {
-                        return Ok(Finished)
-                    }
-                    return Error(ConnectionFault(wire.H3_FRAME_ERROR))
-                },
+        if r.ended && r.have == 0 {
+            return Ok(Finished)
+        }
+        let Some(wire.Head(kind: kind, len: length, ..)) = pull_head(mut r, mut e, c, id)? else {
+            if r.ended {
+                return Ok(Finished)
             }
+            return Ok(Pending)
         }
-        let length = match pull_varint(mut e, c, id, mut r.varint) {
-            Got(n) => n,
-            More => return Ok(Pending),
-            Ended => return Error(ConnectionFault(wire.H3_FRAME_ERROR)),
-        }
-        let kind = option.unwrap(r.kind)
-        r.kind = None
-        list.clear(mut r.varint)
         if forbidden(kind) || extension_signal == Some(kind) {
             return Error(ConnectionFault(wire.H3_FRAME_UNEXPECTED))
         }
@@ -195,7 +253,13 @@ pub fn read_data(
     if ended && r.data > 0 {
         return Error(ConnectionFault(wire.H3_FRAME_ERROR))
     }
+    r.ended = r.ended || ended
     Ok(n)
+}
+
+/// DATA bytes of the current frame that read_data has not returned.
+pkg fn unread(r: Reader) -> u64 noalloc {
+    r.data
 }
 
 pub fn headers(fields: List[qpack.Field]) -> Bytes {
@@ -207,45 +271,4 @@ pub fn headers(fields: List[qpack.Field]) -> Bytes {
 pub fn refuse(mut e: quic.Endpoint, c: quic.ConnectionHandle, id: quic.StreamId, code: u64) {
     let _ = quic.reset(mut e, c, id, code, 0)
     let _ = quic.stop(mut e, c, id, code)
-}
-
-pub opaque type SharedWrite {
-    head: Inline[u8, 9],
-    head_len: u64,
-    at: u64,
-    body: quic.PayloadSlice,
-    fin: bool
-}
-
-/// Prepare a DATA frame with an inline header and the original shared payload.
-pub fn shared_data(take body: quic.PayloadSlice, fin: bool) -> SharedWrite noalloc {
-    let (head, head_len) = wire.data_head(quic.payload_len(body))
-    SharedWrite(head: head, head_len: head_len, at: 0, body: take body, fin: fin)
-}
-
-/// True when handed to QUIC in full. A short write keeps its original shared backing and
-/// resumes from Writable. FIN is queued with the last slice.
-pub fn write_shared(
-    mut w: SharedWrite,
-    mut e: quic.Endpoint,
-    c: quic.ConnectionHandle,
-    id: quic.StreamId,
-) -> Result[bool, quic.QuicError] {
-    if w.at < w.head_len {
-        let n = quic.write(mut e, c, id, bytebuf.view_inline(w.head, w.at, w.head_len), false)?
-        w.at += n
-        if w.at < w.head_len {
-            return Ok(false)
-        }
-    }
-    let body = quic.payload_share(w.body)
-    let n = quic.write_shared_prefix(mut e, c, id, take body, w.fin)?
-    if n == quic.payload_len(w.body) {
-        return Ok(true)
-    }
-    if n > 0 {
-        let rest = quic.payload_share(w.body)
-        w.body = option.unwrap(quic.payload_trim_front(take rest, n))
-    }
-    Ok(false)
 }

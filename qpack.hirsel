@@ -137,6 +137,19 @@ fn find_static(name: Bytes, value: Bytes) -> (Option[u64], Option[u64]) noalloc 
     (None, None)
 }
 
+/// The static table's entry for a `:status` it holds.
+pkg fn status_index(status: u16) -> Option[u64] noalloc {
+    let digits: Inline[
+        u8,
+        3,
+    ] = [
+        b'0' + int.narrow(status / 100),
+        b'0' + int.narrow(status / 10 % 10),
+        b'0' + int.narrow(status % 10),
+    ]
+    find_static(string.as_bytes(":status"), bytebuf.view_inline(digits, 0, 3)).0
+}
+
 /// One encoded field section (RFC 9204 §4.5) with Required Insert Count 0 and Base 0: an
 /// exact static match is an indexed line, a static name match a literal with name
 /// reference, anything else a literal name; strings are Huffman-coded when shorter.

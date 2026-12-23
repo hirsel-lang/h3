@@ -123,7 +123,7 @@ fn send_prefix(
     mut h: Connection,
     mut e: quic.Endpoint,
     id: quic.StreamId,
-    take data: Bytes,
+    data: Bytes,
     fin: bool,
 ) -> Result[(), Error] {
     let n = list.len(data)
@@ -153,7 +153,7 @@ fn flush_prefix(mut h: Connection, mut e: quic.Endpoint, id: quic.StreamId) -> R
             let Prefix(data: take data, fin: fin, ..) = list.remove(mut h.prefixes, i)
             let n = list.len(data)
             h.queued -= n
-            send_prefix(mut h, mut e, id, take data, fin)?
+            send_prefix(mut h, mut e, id, data, fin)?
             return Ok(h.queued == 0 || !has_prefix(h, id))
         }
     }
@@ -237,7 +237,7 @@ pub fn start(
         list.push(mut h.local, id)
         quic.priority(mut e, handle, id, quic.Priority(urgency: 0, then_high: 0, order: 0, then: 0))
             ?=> |err| Transport(err)
-        send_prefix(mut h, mut e, id, clone(data), false)?
+        send_prefix(mut h, mut e, id, data, false)?
     }
     Ok(take h)
 }
@@ -450,26 +450,44 @@ fn checked_fields(fields: List[qpack.Field], mut left: u64) -> bool noalloc {
     true
 }
 
+/// What checked_fields charges for a `:status` field.
+const STATUS_SIZE: u64 = 7 + 3 + qpack.FIELD_OVERHEAD
+
+/// status is the static table's index of a `:status` that head leaves out.
 fn send_fields(
     mut h: Connection,
     mut e: quic.Endpoint,
     id: quic.StreamId,
+    status: Option[u64],
     head: List[qpack.Field],
     fields: List[qpack.Field],
     fin: bool,
 ) -> Result[(), Error] {
     let mut room = h.peer_fields
+    if status != None {
+        if room < STATUS_SIZE {
+            return Error(Capacity)
+        }
+        room -= STATUS_SIZE
+    }
     if !checked_fields(head, mut room) || !checked_fields(fields, mut room) {
         return Error(Capacity)
     }
     let quic.StreamId(n) = id
     let mut instructions: Bytes = list.new()
-    let mut section: Bytes = list.new()
-    let dynamic = qpack.encode_headed(mut h.encode, n, head, fields, mut instructions, mut section)
+    // An encoded field takes no more than checked_fields charged for it.
+    let mut frame: Bytes = list.with_capacity(64 + h.peer_fields - room)
+    let (
+        start,
+        dynamic,
+    ) = qpack.encode_headed(mut h.encode, n, status, head, fields, mut instructions, mut frame)
         ?=> |_| Capacity
+    let end = list.len(frame)
+    wire.write_head(wire.FRAME_HEADERS, end - start, mut frame)
+    let at = qpack.put_before(mut frame, start, end)
     if list.len(instructions) > 0 {
         let enc_stream = h.local[1]
-        if let Error(error) = send_prefix(mut h, mut e, enc_stream, take instructions, false) {
+        if let Error(error) = send_prefix(mut h, mut e, enc_stream, instructions, false) {
             // Encoder state has advanced. The connection must close if the peer cannot see
             // those instructions in order.
             let code = match error {
@@ -480,7 +498,7 @@ fn send_fields(
             return Error(error)
         }
     }
-    let sent = send_prefix(mut h, mut e, id, wire.frame(wire.FRAME_HEADERS, section), fin)
+    let sent = send_prefix(mut h, mut e, id, list.slice(frame, at, end), fin)
     if let Error(_) = sent {
         if dynamic {
             qpack.discard_section(mut h.encode, n)
@@ -504,7 +522,7 @@ pub fn request(
         return Error(State)
     }
     let id = quic.open(mut e, h.handle, true) ?=> |err| Transport(err)
-    if let Error(error) = send_fields(mut h, mut e, id, list.new(), fields, fin) {
+    if let Error(error) = send_fields(mut h, mut e, id, None, list.new(), fields, fin) {
         stream.refuse(mut e, h.handle, id, wire.H3_INTERNAL_ERROR)
         return Error(error)
     }
@@ -540,9 +558,12 @@ pub fn respond(
     }
     // Like trailers, the caller's fields hold no pseudo-header field: :status is the only one.
     message.trailers(fields) ?=> |_| Message
-    let mut head: List[qpack.Field] = list.with_capacity(1)
-    message.push_status(status, mut head)
-    send_fields(mut h, mut e, id, head, fields, fin)?
+    let known = qpack.status_index(status)
+    let mut head: List[qpack.Field] = list.new()
+    if known == None {
+        message.push_status(status, mut head)
+    }
+    send_fields(mut h, mut e, id, known, head, fields, fin)?
     h.exchanges[k].sent_final = status >= 200
     h.exchanges[k].sent_fin = fin
     Ok(())
@@ -655,7 +676,7 @@ pub fn send_trailers(
         return Error(State)
     }
     message.trailers(fields) ?=> |_| Message
-    send_fields(mut h, mut e, id, list.new(), fields, true)?
+    send_fields(mut h, mut e, id, None, list.new(), fields, true)?
     h.exchanges[k].sent_fin = true
     Ok(())
 }
@@ -717,7 +738,7 @@ fn consume_headers(
     }
     if list.len(feedback) > 0 {
         let dec_stream = h.local[2]
-        send_prefix(mut h, mut e, dec_stream, take feedback, false)
+        send_prefix(mut h, mut e, dec_stream, feedback, false)
             ?=> |_| ConnectionFault(wire.H3_EXCESSIVE_LOAD)
     }
     let malformed: stream.Fault = StreamFault(wire.H3_MESSAGE_ERROR)
@@ -868,7 +889,7 @@ fn cancel_qpack(mut h: Connection, mut e: quic.Endpoint, id: quic.StreamId) -> R
     qpack.cancel(mut h.decode, n, mut feedback)
     if list.len(feedback) > 0 {
         let dec_stream = h.local[2]
-        send_prefix(mut h, mut e, dec_stream, take feedback, false) ?=> |_| wire.H3_EXCESSIVE_LOAD
+        send_prefix(mut h, mut e, dec_stream, feedback, false) ?=> |_| wire.H3_EXCESSIVE_LOAD
     }
     Ok(())
 }
@@ -954,7 +975,8 @@ fn handle_read(
     Ok(())
 }
 
-/// Read a DATA payload into out, then publish the next frame boundary when reached.
+/// Read a DATA payload into out. events gets what follows once the frame has ended, or Body again
+/// when out filled first. If the rest has not arrived, receive reports Body when it does.
 pub fn read_data(
     mut h: Connection,
     mut e: quic.Endpoint,
@@ -973,8 +995,11 @@ pub fn read_data(
             if let Some(remaining) = h.exchanges[k].remaining {
                 h.exchanges[k].remaining = Some(remaining - n)
             }
-            let result = handle_read(mut h, mut e, id, mut events)
-            close_on_error(h.handle, mut e, result)?
+            let filled = n > 0 && list.len(out) == list.capacity(out)
+            if filled || stream.unread(h.exchanges[k].reader) == 0 {
+                let result = handle_read(mut h, mut e, id, mut events)
+                close_on_error(h.handle, mut e, result)?
+            }
             Ok(n)
         },
         Error(StreamFault(code)) => {
@@ -1007,8 +1032,7 @@ fn qpack_encoder_readable(
             let mut feedback: Bytes = list.new()
             qpack.insert_count_increment(after - before, mut feedback)
             let dec_stream = h.local[2]
-            send_prefix(mut h, mut e, dec_stream, take feedback, false)
-                ?=> |_| wire.H3_EXCESSIVE_LOAD
+            send_prefix(mut h, mut e, dec_stream, feedback, false) ?=> |_| wire.H3_EXCESSIVE_LOAD
             let mut k = 0u64
             while k < list.len(h.exchanges) {
                 let s = h.exchanges[k].id
@@ -1321,5 +1345,5 @@ pub fn update(
     let (value, len) = http_wire.priority.field_value(p)
     let frame = wire.priority_update(n, bytebuf.view_inline(value, 0, len))
     let ctrl_stream = h.local[0]
-    send_prefix(mut h, mut e, ctrl_stream, take frame, false)
+    send_prefix(mut h, mut e, ctrl_stream, frame, false)
 }

@@ -558,50 +558,80 @@ pub fn encode(
     mut instructions: Bytes,
     mut out: Bytes,
 ) -> Result[bool, QpackError] {
-    encode_headed(mut e, stream, list.new(), fields, mut instructions, mut out)
+    if e.capacity < FIELD_OVERHEAD {
+        encode_section(fields, mut out)
+        return Ok(false)
+    }
+    let mut section: Bytes = list.new()
+    let (
+        at,
+        dynamic,
+    ) = encode_headed(mut e, stream, None, list.new(), fields, mut instructions, mut section)?
+    list.append(mut out, list.slice(section, at, list.len(section)))
+    Ok(dynamic)
 }
 
 type Lines {
-    out: Bytes,
     oldest: u64,
     required: u64
 }
 
-/// Encode one section holding head followed by fields.
+/// Room before the lines for a section's prefix and its HEADERS frame's type and length.
+const BEFORE_LINES: u64 = 40
+
+/// Move the bytes from `end` on in front of `at`; returns where they now start.
+pkg fn put_before(mut out: Bytes, at: u64, end: u64) -> u64 noalloc {
+    let n = list.len(out) - end
+    list.copy_within(mut out, end, at - n, n)
+    list.truncate(mut out, end)
+    at - n
+}
+
+/// Encode one section into an empty `out`: a `:status` with this static index, then head, then
+/// fields. Returns where the section starts, after room for a frame head, and what encode returns.
 pkg fn encode_headed(
     mut e: Encoder,
     stream: u64,
+    status: Option[u64],
     head: List[Field],
     fields: List[Field],
     mut instructions: Bytes,
     mut out: Bytes,
-) -> Result[bool, QpackError] {
+) -> Result[(u64, bool), QpackError] {
+    list.reserve(mut out, BEFORE_LINES)
+    list.fill(mut out, BEFORE_LINES, 0)
+    if let Some(i) = status {
+        http_wire.field_coding.write_prefixed(i, 6, 0xc0, mut out)
+    }
+    let mut lines = Lines(oldest: wire.MAX_VARINT, required: 0)
+    let base = e.table.inserts
     if e.capacity < FIELD_OVERHEAD {
-        encode_section(head, mut out)
+        for f in head {
+            write_static_field(f, mut out)
+        }
         for f in fields {
             write_static_field(f, mut out)
         }
-        return Ok(false)
+    } else {
+        let blocking = can_block(e, stream)
+        encode_lines(mut e, base, blocking, head, mut instructions, mut lines, mut out)?
+        encode_lines(mut e, base, blocking, fields, mut instructions, mut lines, mut out)?
     }
-    let base = e.table.inserts
-    let blocking = can_block(e, stream)
-    let mut lines = Lines(out: list.new(), oldest: wire.MAX_VARINT, required: 0)
-    encode_lines(mut e, base, blocking, head, mut instructions, mut lines)?
-    encode_lines(mut e, base, blocking, fields, mut instructions, mut lines)?
     let prefix_base = if lines.required == 0 {
         0u64
     } else {
         base
     }
+    let end = list.len(out)
     write_field_prefix(lines.required, prefix_base, e.table.max_capacity, mut out)
-    list.append(mut out, lines.out)
+    let at = put_before(mut out, BEFORE_LINES, end)
     if lines.required != 0 {
         list.push(
             mut e.pending,
             Outstanding(stream: stream, oldest: lines.oldest, required: lines.required),
         )
     }
-    Ok(lines.required != 0)
+    Ok((at, lines.required != 0))
 }
 
 fn encode_lines(
@@ -611,13 +641,14 @@ fn encode_lines(
     fields: List[Field],
     mut instructions: Bytes,
     mut lines: Lines,
+    mut out: Bytes,
 ) -> Result[(), QpackError] {
     let references = list.len(e.pending) < e.pending_limit
     let protected = protected_insert(e)
     for f in fields {
         // Paths commonly have unique or request-specific values: they never enter the table.
         if !references || f.name == string.as_bytes(":path") {
-            write_static_field(f, mut lines.out)
+            write_static_field(f, mut out)
             continue
         }
         let name_hash = http_wire.field_index.hash(0, f.name)
@@ -655,13 +686,13 @@ fn encode_lines(
         }
         if let Some(i) = index {
             if i < e.peer_known || blocking {
-                write_index(base, i, mut lines.out)
+                write_index(base, i, mut out)
                 lines.oldest = order.min(lines.oldest, i)
                 lines.required = order.max(lines.required, i + 1)
                 continue
             }
         }
-        write_matched_field(f, static_match, never, mut lines.out)
+        write_matched_field(f, static_match, never, mut out)
     }
     Ok(())
 }

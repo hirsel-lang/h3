@@ -107,10 +107,10 @@ fn pump(mut a: Side, mut b: Side, addr: Addr, now: u64) -> u64 {
     n
 }
 
-fn pump_h3(mut a: Side, mut b: Side, addr: Addr, now: u64) -> (u64, Result[(), u64]) {
+/// Carry what `a` has to send to QUIC at `b`, which has not yet told h3 of `input`.
+fn carry(mut a: Side, mut b: Side, addr: Addr, now: u64, mut input: List[quic.Event]) -> u64 {
     let mut wire: Bytes = list.with_capacity(38400)
     let mut tx: List[quic.Output] = list.with_capacity(33)
-    let mut input: List[quic.Event] = list.new()
     let _ = quic.poll(mut a.q, mut wire, mut tx, now)
     let mut n = 0u64
     for p in tx {
@@ -124,6 +124,12 @@ fn pump_h3(mut a: Side, mut b: Side, addr: Addr, now: u64) -> (u64, Result[(), u
             quic.receive_datagram(mut b.q, mut input, now, addr, 0, mut wire, at, len)
         }
     }
+    n
+}
+
+fn pump_h3(mut a: Side, mut b: Side, addr: Addr, now: u64) -> (u64, Result[(), u64]) {
+    let mut input: List[quic.Event] = list.new()
+    let n = carry(mut a, mut b, addr, now, mut input)
     for ev in input {
         if let Connected(c: id, ..) = ev {
             b.handle = Some(id)
@@ -927,6 +933,95 @@ fn large_shared_body_copies_only_once() -> Result[(), ()] {
     let copied = quic.payload_bytes_copied(server.q, handle) - before
     assert(received == body)
     assert(copied == frame_head + len)
+    Ok(())
+}
+
+/// A request at `server` whose client has opened it with a POST and whose body has not begun.
+fn open_upload(mut client: Side, mut server: Side) -> quic.StreamId {
+    connected(mut client, true)
+    connected(mut server, false)
+    let mut fields = get()
+    fields[0] = f(b":method", b"POST")
+    let id = client_request(mut client, fields, false)
+    settle(mut client, mut server, 1000000)
+    list.clear(mut server.events)
+    id
+}
+
+/// The unread bytes in the one Body event `side` holds.
+fn only_body(side: Side) -> Option[u64] {
+    if list.len(side.events) == 1 {
+        if let Body(_, n) = side.events[0] {
+            return Some(n)
+        }
+    }
+    None
+}
+
+/// bug: read_data reported Body again for bytes that had not arrived, so a caller that works
+/// through its events read nothing for ever. One DATA frame of 100 bytes comes as 40, then 60.
+@test
+fn body_is_reported_only_when_there_is_more_to_read() -> Result[(), ()] {
+    let (c0, s0) = peers()
+    let mut client = take c0
+    let mut server = take s0
+    settle(mut client, mut server, 1)
+    let id = open_upload(mut client, mut server)
+    let payload: Bytes = list.filled(100, b'x')
+    let frame = wire.frame(wire.FRAME_DATA, payload)
+    raw_send(mut client, id, list.slice(frame, 0, 43), false)
+    settle(mut client, mut server, 2000000)
+    assert(only_body(server) == Some(100))
+    let mut got: Bytes = list.with_capacity(30)
+    // The buffer fills first, so ten bytes are left to ask for.
+    list.clear(mut server.events)
+    assert(read_body(mut server, id, mut got) == 30)
+    assert(only_body(server) == Some(70))
+    list.clear(mut server.events)
+    let mut rest: Bytes = list.with_capacity(200)
+    assert(read_body(mut server, id, mut rest) == 10)
+    assert(list.is_empty(server.events))
+    raw_send(mut client, id, list.slice(frame, 43, list.len(frame)), true)
+    settle(mut client, mut server, 3000000)
+    assert(only_body(server) == Some(60))
+    list.clear(mut server.events)
+    assert(read_body(mut server, id, mut rest) == 60)
+    let Finished(_) = server.events[0] else {
+        fail("the upload did not finish")
+    }
+    Ok(())
+}
+
+/// RFC 9114 §4.1: a message whose stream is reset is not complete. bug: a reset that arrived
+/// with the bytes before it made the next read at a frame boundary report Finished.
+@test
+fn an_upload_reset_between_frames_never_finishes() -> Result[(), ()] {
+    let (c0, s0) = peers()
+    let mut client = take c0
+    let mut server = take s0
+    settle(mut client, mut server, 1)
+    let id = open_upload(mut client, mut server)
+    let whole = wire.frame(wire.FRAME_DATA, b"first")
+    raw_send(mut client, id, whole, false)
+    let mut input: List[quic.Event] = list.new()
+    assert(carry(mut client, mut server, CLIENT, 2000000, mut input) > 0)
+    let handle = option.unwrap(client.handle)
+    result.unwrap(quic.reset(mut client.q, handle, id, wire.H3_REQUEST_CANCELLED, 0))
+    assert(carry(mut client, mut server, CLIENT, 2000000, mut input) > 0)
+    if let Some(mut conn) = server.h {
+        result.unwrap(h3.receive(mut conn, mut server.q, input, mut server.events))
+    }
+    let mut cancelled = false
+    for ev in server.events {
+        match ev {
+            Finished(_) => fail("a reset upload finished"),
+            Cancelled(at, _) => {
+                cancelled = at == id
+            },
+            _ => (),
+        }
+    }
+    assert(cancelled)
     Ok(())
 }
 
