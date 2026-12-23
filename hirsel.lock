@@ -11,7 +11,7 @@ pkg_v1.Lock(
         )),
         ("hirsel.ai/h3@1", LockRow(
             kind: Member(
-                version: "1.0.33",
+                version: "1.0.34",
                 dir: ".",
             ),
             edges: ["hirsel.ai/bitpack@1", "hirsel.ai/http_wire@1", "hirsel.ai/quic@1", "std@1"],
@@ -42,9 +42,9 @@ pkg_v1.Lock(
         )),
         ("hirsel.ai/quic@1", LockRow(
             kind: Published(
-                version: "1.9.38",
-                root: "sha256:026cb248e98a6ac10b71365dd507ac419953f3e6cfde1c511655e4746618b0c9",
-                source: Git(url: "https://github.com/hirsel-lang/quic", rev: "a95648056a92c94b7cfc4a77df803f74ef90915f"),
+                version: "1.9.39",
+                root: "sha256:b9b2968f7377543dbf8936a863f2590c9a716f35f7a9e903efd11c4bed15fe21",
+                source: Git(url: "https://github.com/hirsel-lang/quic", rev: "a61a1f7728587133d8ffdb6f96349971c3a6a678"),
             ),
             edges: ["hirsel.ai/bitpack@1", "hirsel.ai/multipath@1", "hirsel.ai/path_keys@1", "std@1"],
         )),
