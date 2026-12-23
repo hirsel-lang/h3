@@ -64,3 +64,4 @@ capacity limit and 128 unacknowledged dynamic sections.
 
 Run the package laws with `hirsel test . --all --locked`. The
 [header-byte benchmark](bench/README.md) runs separately.
+`interop.py` runs a client and a server of this package against aioquic.

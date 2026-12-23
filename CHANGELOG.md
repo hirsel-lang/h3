@@ -2,7 +2,8 @@
 
 ## h3 2.0.5 and h3_server 1.0.7
 
-The tests compare the QPACK static table with RFC 9204 Appendix A. Behavior is unchanged.
+The tests compare the QPACK static table with RFC 9204 Appendix A, and CI runs the client and
+the server against aioquic. Behavior is unchanged.
 
 ## h3 2.0.4 and h3_server 1.0.6
 

@@ -69,6 +69,13 @@ pkg_v1.Lock(
             ),
             edges: ["hirsel.ai/h3@2", "hirsel.ai/quic@1", "std@1"],
         )),
+        ("local/h3_interop@0", LockRow(
+            kind: Member(
+                version: "0.0.0",
+                dir: "interop",
+            ),
+            edges: ["hirsel.ai/h3@2", "hirsel.ai/quic@1", "std@1"],
+        )),
         ("std@1", LockRow(
             kind: Toolchain,
             edges: [],

@@ -1,0 +1,36 @@
+pkg_v1.Package(
+    name: "local/h3_interop",
+    version: "0.0.0",
+    min_hirsel: "0.6.0",
+    charge: ChargeV1,
+    build: Some(Build(root_limit: Some(67108864))),
+    sources: [("interop.hirsel", "main")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        (
+            "h3",
+            Path(
+                package: "hirsel.ai/h3",
+                major: 2,
+                path: "..",
+                authority: [Net, Clock, Random, Secret],
+            ),
+        ),
+        (
+            "quic",
+            Published(
+                package: "hirsel.ai/quic",
+                major: 1,
+                root: "sha256:7ccd264faa87e4b245c6ce9ed629ae963688514f3bb4ba68ee8c8ac43ebccd79",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/quic",
+                    rev: "2b974cb91c0f8b6b88727c1ef0844ff724365c26",
+                    reference: None,
+                    dir: None,
+                ),
+                authority: [Net, Clock, Random, Secret],
+            ),
+        ),
+    ],
+    program: Some(Program()),
+)

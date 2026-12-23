@@ -1,0 +1,385 @@
+// The HTTP/3 endpoint interop.py runs against a stock peer on loopback UDP.
+// Usage: interop server
+//        interop client PORT PIN_HEX ROUNDS BODY_BYTES FIELD...
+// The server reads cert.der and key.der from its directory, prints `bound <port>`, and answers
+// each request with status 200 and the request's own fields, body and trailers.
+// The client sends ROUNDS requests one after another. A FIELD is name=value, or +name=value for
+// a trailer. For each it prints what it read: `head <status>`, `field <name> <value>` and
+// `trailer <name> <value>` in hex, `body <count> <sha256>`, then `finished`, or
+// `cancelled <code>` for a request the peer refused.
+// Either prints `closed <reason>` when the connection ends.
+const SECOND: u64 = 1000000000
+
+type Exchange {
+    id: quic.StreamId,
+    fields: List[h3.qpack.Field],
+    body: Bytes,
+    trailers: List[h3.qpack.Field],
+    answering: bool
+}
+
+type Side {
+    q: quic.Endpoint,
+    socket: UdpSocket,
+    client: bool,
+    c: Option[quic.ConnectionHandle],
+    exchanges: List[Exchange],
+    buf: Bytes,
+    ended: bool
+}
+
+fn say(out: Stdout, line: String) waits {
+    result.unwrap(stdout.write(out, line))
+    result.unwrap(stdout.write(out, "\n"))
+}
+
+fn say_field(out: Stdout, tag: String, field: h3.qpack.Field) waits {
+    let mut line = string.from(tag)
+    string.push(mut line, " ")
+    std.hex.encode_to(mut line, field.name)
+    string.push(mut line, " ")
+    std.hex.encode_to(mut line, field.value)
+    say(out, line)
+}
+
+fn argument(a: Args, i: u64) -> String {
+    let Some(v) = args.get(a, i) else {
+        fail("missing argument")
+    }
+    string.from(v)
+}
+
+fn sealed(r: Random, policy: String) -> Secret[Bytes] {
+    let mut raw: Bytes = list.with_capacity(32)
+    host.random(r, mut raw)
+    result.unwrap(secret.seal(take raw, policy))
+}
+
+fn config(r: Random) -> quic.EndpointConfig {
+    quic.EndpointConfig(
+        member: 0,
+        members: 1,
+        cid: quic.cid_defaults(),
+        max_mtu: 1452,
+        retry: quic.retry_defaults(Never),
+        ack: quic.ack_defaults(),
+        path: quic.path_defaults(),
+        reset_key: sealed(r, "mac"),
+        token_key: sealed(r, "kdf"),
+        limits: quic.EndpointLimits(connections: 4, unvalidated: 4, datagram_bytes: 0),
+    )
+}
+
+/// Windows below BODY in interop.py, so every body waits for flow control credit.
+fn transport() -> quic.TransportConfig {
+    let mut alpn: List[String] = list.with_capacity(1)
+    list.push(mut alpn, "h3")
+    quic.TransportConfig(
+        max_idle_ms: 20000,
+        initial_max_data: 131072,
+        initial_max_stream_data: 65536,
+        max_streams_bidi: 8,
+        max_streams_uni: 3,
+        max_datagram_frame: 0,
+        send_bytes: 131072,
+        flow: quic.flow_defaults(),
+        alpn: take alpn,
+        client_pins: None,
+    )
+}
+
+fn identity(certs: Dir) -> quic.handshake.Identity waits {
+    let mut cert: Bytes = list.new()
+    result.unwrap(std.file.read(certs, mut cert, "cert.der"))
+    let mut key_der: Bytes = list.new()
+    result.unwrap(std.file.read(certs, mut key_der, "key.der"))
+    let mut chain: List[Bytes] = list.with_capacity(1)
+    list.push(mut chain, take cert)
+    let key = result.unwrap(secret.seal(take key_der, "tls_serve"))
+    Identity(chain: take chain, key: take key, alg: P256)
+}
+
+fn pins(text: String) -> List[quic.handshake.Pin] {
+    let mut digest: Bytes = list.new()
+    assert(std.hex.decode(mut digest, string.as_bytes(text)))
+    let mut d: Inline[u8, 32] = [0; 32]
+    for i in 0u64 .. 32 {
+        d[i] = digest[i]
+    }
+    let mut out: List[quic.handshake.Pin] = list.with_capacity(1)
+    list.push(mut out, Cert(d))
+    take out
+}
+
+/// Byte i of a body: (31 i + 7) mod 256, as interop.py computes it.
+fn pattern(n: u64) -> Bytes {
+    let mut b: Bytes = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut b, int.narrow((i * 31 + 7) & 0xff))
+    }
+    take b
+}
+
+fn find(exchanges: List[Exchange], id: quic.StreamId) -> Option[u64] {
+    for i in 0u64 .. list.len(exchanges) {
+        if exchanges[i].id == id {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn track(mut s: Side, id: quic.StreamId, fields: List[h3.qpack.Field]) {
+    list.push(
+        mut s.exchanges,
+        Exchange(
+            id,
+            fields: clone(fields),
+            body: list.new(),
+            trailers: list.new(),
+            answering: false,
+        ),
+    )
+}
+
+fn payload(body: Bytes) -> quic.PayloadSlice {
+    quic.payload_whole(shared.new(clone(body)))
+}
+
+/// Report a finished response and forget its exchange.
+fn report(mut s: Side, i: u64, out: Stdout) waits {
+    let x = list.remove(mut s.exchanges, i)
+    let mut line = string.from("body \(list.len(x.body)) ")
+    let digest = std.sha256.hash(x.body)
+    let mut raw: Bytes = list.with_capacity(32)
+    for k in 0u64 .. 32 {
+        list.push(mut raw, digest[k])
+    }
+    std.hex.encode_to(mut line, raw)
+    say(out, line)
+    for field in x.trailers {
+        say_field(out, "trailer", field)
+    }
+    say(out, "finished")
+}
+
+fn handle(mut s: Side, mut h: h3.Connection, take first: List[h3.Event], out: Stdout) waits {
+    let mut batch = take first
+    while list.len(batch) > 0 {
+        let mut more: List[h3.Event] = list.new()
+        for event in batch {
+            match event {
+                Requested(id, request) => track(mut s, id, request.fields),
+                Responded(id, head) => {
+                    track(mut s, id, list.new())
+                    say(out, "head \(head.status)")
+                    for field in head.fields {
+                        say_field(out, "field", field)
+                    }
+                },
+                Body(id, _) => {
+                    list.clear(mut s.buf)
+                    let _ = h3.read_data(mut h, mut s.q, id, mut s.buf, mut more)
+                    let i = option.unwrap(find(s.exchanges, id))
+                    list.append(mut s.exchanges[i].body, s.buf)
+                },
+                Trailers(id, fields) => {
+                    let i = option.unwrap(find(s.exchanges, id))
+                    s.exchanges[i].trailers = clone(fields)
+                },
+                Finished(id) => {
+                    let i = option.unwrap(find(s.exchanges, id))
+                    if s.client {
+                        report(mut s, i, out)
+                    } else {
+                        s.exchanges[i].answering = true
+                        let x = s.exchanges[i]
+                        result.unwrap(h3.respond(mut h, mut s.q, id, 200, x.fields, false))
+                        result.unwrap(h3.send_data(mut h, mut s.q, id, payload(x.body), false))
+                    }
+                },
+                Cancelled(id, code) => {
+                    say(out, "cancelled \(code)")
+                    if let Some(i) = find(s.exchanges, id) {
+                        let _ = list.remove(mut s.exchanges, i)
+                    }
+                },
+                _ => (),
+            }
+        }
+        batch = take more
+    }
+}
+
+/// Send the trailers of every answer whose body has gone to QUIC.
+fn finish_answers(mut s: Side, mut h: h3.Connection) {
+    let mut i = 0u64
+    while i < list.len(s.exchanges) {
+        let x = s.exchanges[i]
+        let id = x.id
+        if x.answering {
+            if let Ok(_) = h3.send_trailers(mut h, mut s.q, id, x.trailers) {
+                result.unwrap(h3.release(mut h, mut s.q, id))
+                let _ = list.remove(mut s.exchanges, i)
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+fn turn(mut s: Side, mut live: Option[h3.Connection], clock: Clock, out: Stdout) waits {
+    let mut events: List[quic.Event] = list.new()
+    let wake = host.mono_ns(clock) + SECOND / 100
+    result.unwrap(quic.drive(mut s.q, clock, mut s.socket, mut events, wake))
+    for event in events {
+        match event {
+            Connected(c: c, ..) => {
+                s.c = Some(c)
+                live = Some(result.unwrap(h3.start(mut s.q, c, s.client, h3.defaults())))
+            },
+            Closed(_, reason) => {
+                match reason {
+                    Transport(code: code, ..) => say(out, "closed transport \(code)"),
+                    Application(code: code) => say(out, "closed application \(code)"),
+                    Refused(Pin) => say(out, "closed pin"),
+                    _ => say(out, "closed other"),
+                }
+                s.ended = true
+            },
+            _ => (),
+        }
+    }
+    if let Some(mut h) = live {
+        let mut read: List[h3.Event] = list.new()
+        let _ = h3.receive(mut h, mut s.q, events, mut read)
+        handle(mut s, mut h, take read, out)
+        finish_answers(mut s, mut h)
+    }
+}
+
+fn field(name: Bytes, value: Bytes) -> h3.qpack.Field {
+    h3.qpack.Field(name: clone(name), value: clone(value))
+}
+
+fn parse(text: String) -> h3.qpack.Field {
+    let (name, value) = option.unwrap(string.split_once(text, "="))
+    field(string.as_bytes(name), string.as_bytes(value))
+}
+
+pub fn main(
+    n: Net,
+    clock: Clock,
+    r: Random,
+    out: Stdout,
+    certs: Dir,
+    a: Args,
+) -> Result[(), Exit] waits {
+    let client = argument(a, 0) == "client"
+    let (
+        take socket,
+        local,
+    ) = result
+        .unwrap(host.udp_bind(
+        n,
+        std.net.localhost(0),
+        UdpOptions(
+            slots: 64,
+            slot_bytes: 1536,
+            recv_bytes: 0,
+            send_bytes: 0,
+            busy_poll_us: 0,
+            stamps: None,
+        ),
+    ))
+    let mut profiles: List[quic.ListenerProfile] = list.new()
+    if !client {
+        list.push(
+            mut profiles,
+            quic.ListenerProfile(identity: Some(identity(certs)), transport: transport()),
+        )
+    }
+    let q = result.unwrap(quic.endpoint(r, config(r), take profiles))
+    let mut s = Side(
+        q: take q,
+        socket: take socket,
+        client,
+        c: None,
+        exchanges: list.new(),
+        buf: list.with_capacity(16384),
+        ended: false,
+    )
+    let mut live: Option[h3.Connection] = None
+    let until = host.mono_ns(clock) + 60 * SECOND
+    if !client {
+        say(out, "bound \(local.port)")
+        while host.mono_ns(clock) < until {
+            turn(mut s, mut live, clock, out)
+        }
+        return Ok(())
+    }
+    let port: u16 = result.unwrap(int.parse(argument(a, 1)))
+    let _ = result
+        .unwrap(quic.connect(
+        mut s.q,
+        host.mono_ns(clock),
+        std.net.localhost(port),
+        "localhost",
+        pins(argument(a, 2)),
+        None,
+        transport(),
+    ))
+    let rounds: u64 = result.unwrap(int.parse(argument(a, 3)))
+    let body = pattern(result.unwrap(int.parse(argument(a, 4))))
+    let mut fields: List[h3.qpack.Field] = list.new()
+    list.push(mut fields, field(b":method", b"POST"))
+    list.push(mut fields, field(b":scheme", b"https"))
+    list.push(mut fields, field(b":authority", b"localhost"))
+    list.push(mut fields, field(b":path", b"/echo"))
+    let mut trailers: List[h3.qpack.Field] = list.new()
+    let mut i = 5u64
+    while let Some(v) = args.get(a, i) {
+        let text = string.from(v)
+        if string.starts_with(text, "+") {
+            list.push(mut trailers, parse(string.slice(text, 1, string.byte_len(text))))
+        } else {
+            list.push(mut fields, parse(text))
+        }
+        i += 1
+    }
+    for _ in 0u64 .. rounds {
+        while s.c == None && !s.ended {
+            turn(mut s, mut live, clock, out)
+        }
+        let mut open: Option[quic.StreamId] = None
+        if let Some(mut h) = live {
+            let id = result.unwrap(h3.request(mut h, mut s.q, fields, false))
+            result.unwrap(h3.send_data(mut h, mut s.q, id, payload(body), false))
+            open = Some(id)
+        }
+        let mut sent = false
+        while !s.ended {
+            assert(host.mono_ns(clock) < until)
+            turn(mut s, mut live, clock, out)
+            let id = option.unwrap(open)
+            let mut over = false
+            if let Some(mut h) = live {
+                over = !h3.has_exchange(h, id)
+                if !over && !sent {
+                    if let Ok(_) = h3.send_trailers(mut h, mut s.q, id, trailers) {
+                        sent = true
+                    }
+                }
+            }
+            if over {
+                break
+            }
+        }
+    }
+    if let (Some(c), false) = (s.c, s.ended) {
+        quic.close(mut s.q, c, h3.wire.H3_NO_ERROR, b"")
+        turn(mut s, mut live, clock, out)
+        say(out, "done")
+    }
+    Ok(())
+}

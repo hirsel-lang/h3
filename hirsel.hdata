@@ -1,5 +1,5 @@
 pkg_v1.Workspace(
-    members: ["server", "examples/connection", "bench"],
+    members: ["server", "examples/connection", "bench", "interop"],
     root_package: Some(Package(
         name: "hirsel.ai/h3",
         version: "2.0.5",
