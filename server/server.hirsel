@@ -136,9 +136,8 @@ fn generation(id: quic.handshake.Identity, random: Random) -> Result[Generation,
 
 type Outcome: cross = Drained | Expired | Lost
 
-const ROUND_NS: u64 = 5000000
-
-const QUIET_NS: u64 = 2 * ROUND_NS
+/// How long a unit with open connections waits before it looks for a command.
+const COMMAND_NS: u64 = 100000000
 
 type Command: cross = Start | Drain(u64)
 
@@ -660,7 +659,6 @@ fn run_member[X: cross, S](take launch: Launch[X, S]) -> Outcome waits {
         return Lost
     }
     let mut deadline: Option[u64] = None
-    let mut quiet_at = int.saturating_add(host.mono_ns(clock), QUIET_NS)
     loop {
         if let Ok(Drain(at)) = conn.try_receive(rx) {
             deadline = Some(at)
@@ -688,11 +686,8 @@ fn run_member[X: cross, S](take launch: Launch[X, S]) -> Outcome waits {
             handler,
         )
         let now = host.mono_ns(clock)
-        if !list.is_empty(input) {
-            quiet_at = int.saturating_add(now, QUIET_NS)
-        }
         list.clear(mut input)
-        let mut wake = int.saturating_add(now, ROUND_NS)
+        let mut wake = int.saturating_add(now, COMMAND_NS)
         if let Some(at) = deadline {
             if now >= at {
                 return Expired
@@ -707,27 +702,23 @@ fn run_member[X: cross, S](take launch: Launch[X, S]) -> Outcome waits {
                 }
             }
             wake = order.min(at, wake)
-        } else if now >= quiet_at {
-            let step = quic.drive_with_wait(
-                mut e,
-                clock,
-                mut socket,
-                mut input,
-                scoped fn(next: Option[u64]) -> Until {
-                    match next {
-                        Some(at) => At(clock, order.min(at, wake)),
-                        // Drain is queued before the shared clock advances, even if it races this wait.
-                        None => At(interrupt, 1),
-                    }
-                },
-            )
-            if let Error(_) = step {
-                return Lost
-            }
-            quiet_at = int.saturating_add(host.mono_ns(clock), QUIET_NS)
-            continue
         }
-        if let Error(_) = quic.drive(mut e, clock, mut socket, mut input, wake) {
+        let draining = deadline != None
+        let step = quic.drive_with_wait(
+            mut e,
+            clock,
+            mut socket,
+            mut input,
+            scoped fn(next: Option[u64]) -> Until {
+                match next {
+                    Some(at) => At(clock, order.min(at, wake)),
+                    None if draining => At(clock, wake),
+                    // Drain is queued before the shared clock advances, even if it races this wait.
+                    None => At(interrupt, 1),
+                }
+            },
+        )
+        if let Error(_) = step {
             return Lost
         }
 

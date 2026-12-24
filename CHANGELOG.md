@@ -1,5 +1,10 @@
 # Changelog
 
+## h3 2.0.7 and h3_server 1.0.9
+
+- A server unit waits for its next real deadline. Before, it woke every 5 ms while it had recent traffic, so a lone request cost about ten receive calls. A drain reaches a unit with open connections within 100 ms, and an idle one at once.
+- Use QUIC 1.9.45.
+
 ## h3 2.0.6 and h3_server 1.0.8
 
 A stop, a reset or a full queue on one request now ends only that request. Before, some of these closed the whole connection.

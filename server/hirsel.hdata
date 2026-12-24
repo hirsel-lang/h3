@@ -1,6 +1,6 @@
 pkg_v1.Package(
     name: "hirsel.ai/h3_server",
-    version: "1.0.8",
+    version: "1.0.9",
     min_hirsel: "0.6.0",
     description: Some("HTTP/3 server groups with one bounded unit per QUIC-steered socket."),
     topics: Some(["http3", "quic", "server", "networking"]),
@@ -22,10 +22,10 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/quic",
                 major: 1,
-                root: "sha256:38643a2162ca662b738a5256c9fb8747f34d7924b2ba8f827854f8c16471be5d",
+                root: "sha256:f21cf77e22711c831087d3b991645b2d0c8855c187e527dad923096107523f5d",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/quic",
-                    rev: "b334bae240ae0a4ca371bd6f3f1549ce668072e4",
+                    rev: "1935d6ca81c928963be1c50494ef5c877dde103a",
                     reference: None,
                     dir: None,
                 ),
