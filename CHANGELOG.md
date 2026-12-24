@@ -1,5 +1,10 @@
 # Changelog
 
+## h3 6.0.0 and h3_server 5.0.0
+
+- Use QUIC 3.0.0. A program that uses `quic` beside `h3` moves to it too. The API of `h3` is otherwise unchanged.
+- With path_keys 1.0.1, opening and sealing a packet allocates nothing, and a full handshake takes about 106 fewer allocations on the server.
+
 ## h3 5.0.0 and h3_server 4.0.0
 
 - `Limits.skip_scratch_bytes` is gone. A connection reads headers and skipped frames through one working buffer, which it keeps up to 1 KiB.

@@ -1515,7 +1515,7 @@ pub fn begin_shutdown(mut h: Connection, mut e: quic.Endpoint) -> Result[(), Err
 /// Whether the peer has acknowledged everything sent on the control stream. After
 /// begin_shutdown this means the first GOAWAY arrived and finish_shutdown may follow
 /// (RFC 9114 section 5.2).
-pub fn goaway_acknowledged(h: Connection, e: quic.Endpoint) -> bool {
+pub fn goaway_acknowledged(h: Connection, e: quic.Endpoint) -> bool noalloc {
     !has_prefix(h, h.local[0]) && quic.stream_held(e, h.handle, h.local[0]) == 0
 }
 

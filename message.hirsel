@@ -254,7 +254,7 @@ fn unbroken(value: Bytes) -> bool noalloc {
     true
 }
 
-fn http_scheme(scheme: Bytes) -> bool {
+fn http_scheme(scheme: Bytes) -> bool noalloc {
     std.http1.equal_ascii(scheme, b"http") || std.http1.equal_ascii(scheme, b"https")
 }
 
@@ -264,7 +264,7 @@ fn validate_target(
     method: u64,
     scheme: Option[u64],
     path: Option[u64],
-) -> Result[(), MessageError] {
+) -> Result[(), MessageError] noalloc {
     if let Some(s) = scheme {
         if !valid_scheme(qpack.value(fields, s)) {
             return Error(Malformed)
@@ -286,7 +286,7 @@ fn validate_authority(
     start: u64,
     scheme: Option[u64],
     authority: Option[u64],
-) -> Result[(), MessageError] {
+) -> Result[(), MessageError] noalloc {
     let http = match scheme {
         Some(s) => http_scheme(qpack.value(fields, s)),
         None => false,
