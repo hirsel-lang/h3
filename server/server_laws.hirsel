@@ -51,6 +51,16 @@ fn make_member(take seed: Seed, index: u64) -> Option[(h3_server.Options, Local)
     Some((h3_server.options(take t), Local(index, lose, exhaust)))
 }
 
+fn finish_request(
+    state: Local,
+    mut h: h3.Connection,
+    mut e: quic.Endpoint,
+    id: quic.StreamId,
+) -> Result[(), h3.Error] {
+    h3.respond(mut h, mut e, id, int.narrow(200 + state.index), list.new(), true)?
+    h3.release(mut h, mut e, id)
+}
+
 fn answer_request(
     mut state: Local,
     c: quic.ConnectionHandle,
@@ -59,7 +69,7 @@ fn answer_request(
     event: h3.Event,
 ) -> Result[(), h3.Error] waits {
     match event {
-        Requested(id, r) => {
+        Requested(id, r, end) => {
             if state.exhaust {
                 let huge: Bytes = list.with_capacity(16777216)
                 fail("handler exceeded unit budget")
@@ -77,11 +87,11 @@ fn answer_request(
             if r.path == Some(b"/wait") {
                 h3.respond(mut h, mut e, id, 103, list.new(), false)?
             }
+            if end {
+                finish_request(state, mut h, mut e, id)?
+            }
         },
-        Finished(id) => {
-            h3.respond(mut h, mut e, id, int.narrow(200 + state.index), list.new(), true)?
-            h3.release(mut h, mut e, id)?
-        },
+        Finished(id) => finish_request(state, mut h, mut e, id)?,
         Cancelled(id, _) => h3.release(mut h, mut e, id)?,
         _ => (),
     }

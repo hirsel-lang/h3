@@ -9,19 +9,19 @@ pkg_v1.Lock(
             ),
             edges: ["std@1"],
         )),
-        ("hirsel.ai/h3@2", LockRow(
+        ("hirsel.ai/h3@3", LockRow(
             kind: Member(
-                version: "2.0.7",
+                version: "3.0.0",
                 dir: ".",
             ),
             edges: ["hirsel.ai/bitpack@1", "hirsel.ai/http_wire@1", "hirsel.ai/quic@1", "std@1"],
         )),
-        ("hirsel.ai/h3_server@1", LockRow(
+        ("hirsel.ai/h3_server@2", LockRow(
             kind: Member(
-                version: "1.0.9",
+                version: "2.0.0",
                 dir: "server",
             ),
-            edges: ["hirsel.ai/h3@2", "hirsel.ai/quic@1", "std@1"],
+            edges: ["hirsel.ai/h3@3", "hirsel.ai/quic@1", "std@1"],
         )),
         ("hirsel.ai/http_wire@1", LockRow(
             kind: Published(
@@ -60,21 +60,21 @@ pkg_v1.Lock(
                 version: "0.0.0",
                 dir: "bench",
             ),
-            edges: ["hirsel.ai/h3@2", "std@1"],
+            edges: ["hirsel.ai/h3@3", "std@1"],
         )),
         ("local/h3_connection@0", LockRow(
             kind: Member(
                 version: "0.0.0",
                 dir: "examples/connection",
             ),
-            edges: ["hirsel.ai/h3@2", "hirsel.ai/quic@1", "std@1"],
+            edges: ["hirsel.ai/h3@3", "hirsel.ai/quic@1", "std@1"],
         )),
         ("local/h3_interop@0", LockRow(
             kind: Member(
                 version: "0.0.0",
                 dir: "interop",
             ),
-            edges: ["hirsel.ai/h3@2", "hirsel.ai/quic@1", "std@1"],
+            edges: ["hirsel.ai/h3@3", "hirsel.ai/quic@1", "std@1"],
         )),
         ("std@1", LockRow(
             kind: Toolchain,

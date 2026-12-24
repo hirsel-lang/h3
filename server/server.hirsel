@@ -420,7 +420,9 @@ type Session {
 
 type Sessions {
     live: List[Session],
-    slots: Map[quic.ConnectionHandle, u64]
+    slots: Map[quic.ConnectionHandle, u64],
+    /// Requests whose handler failed during the current QUIC event.
+    failed: List[quic.StreamId]
 }
 
 fn forget(mut sessions: Sessions, at: u64) {
@@ -459,7 +461,7 @@ fn ended_early(failed: List[quic.StreamId], id: quic.StreamId) -> bool noalloc {
 /// The request an event belongs to.
 fn request_of(event: h3.Event) -> Option[quic.StreamId] noalloc {
     match event {
-        Requested(id, _) => Some(id),
+        Requested(id, ..) => Some(id),
         Informational(id, _) => Some(id),
         Responded(id, _) => Some(id),
         Body(id, _) => Some(id),
@@ -507,9 +509,7 @@ fn dispatch[S](
             continue
         }
         list.clear(mut out)
-        if let Error(
-            _,
-        ) = h3.receive(mut sessions.live[at].h, mut e, list.slice(input, i, i + 1), mut out) {
+        if let Error(_) = h3.receive_event(mut sessions.live[at].h, mut e, input[i], mut out) {
             forget(mut sessions, at)
             continue
         }
@@ -518,11 +518,11 @@ fn dispatch[S](
             ended = true
         }
         // One QUIC event concerns one stream, but a blocked section can free several requests.
-        let mut failed: List[quic.StreamId] = list.new()
+        list.clear(mut sessions.failed)
         for event in out {
             let request = request_of(event)
             if let Some(id) = request {
-                if ended_early(failed, id) {
+                if ended_early(sessions.failed, id) {
                     continue
                 }
             }
@@ -538,7 +538,7 @@ fn dispatch[S](
                         h3.wire.H3_INTERNAL_ERROR,
                     )
                     let _ = h3.release(mut sessions.live[at].h, mut e, id)
-                    list.push(mut failed, id)
+                    list.push(mut sessions.failed, id)
                     continue
                 }
                 quic.close(mut e, c, h3.wire.H3_INTERNAL_ERROR, b"")
@@ -641,7 +641,7 @@ fn run_member[X: cross, S](take launch: Launch[X, S]) -> Outcome waits {
     let mut socket = take bound
     let mut e = take endpoint
     let mut state = take local
-    let mut sessions = Sessions(live: list.new(), slots: map.new())
+    let mut sessions = Sessions(live: list.new(), slots: map.new(), failed: list.new())
     let mut input: List[quic.Event] = list.new()
     let mut out: List[h3.Event] = list.new()
     let pair: Result[(Client[Command], Inbox[Command]), Capacity] = conn.new(2, bytes 0)

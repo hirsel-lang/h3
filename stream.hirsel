@@ -257,6 +257,11 @@ pub fn read_data(
     Ok(n)
 }
 
+/// Whether the stream ended with the last frame that next returned.
+pkg fn at_end(r: Reader) -> bool noalloc {
+    r.ended && r.have == 0 && r.data == 0 && r.skip == 0
+}
+
 /// DATA bytes of the current frame that read_data has not returned.
 pkg fn unread(r: Reader) -> u64 noalloc {
     r.data

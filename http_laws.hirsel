@@ -327,8 +327,8 @@ fn request_authority_is_validated_before_dispatch() -> Result[(), ()] {
         settle(mut client, mut server, now)
         now += 1000000
         if valid {
-            assert(list.len(server.events) == 2)
-            if let Requested(stream, req) = server.events[0] {
+            assert(list.len(server.events) == 1)
+            if let Requested(stream, req, true) = server.events[0] {
                 assert(stream == id && req.authority == authority)
                 if let Some(s) = req.scheme {
                     assert(s == scheme)
@@ -340,11 +340,6 @@ fn request_authority_is_validated_before_dispatch() -> Result[(), ()] {
                 }
             } else {
                 fail("valid authority must reach the handler")
-            }
-            if let Finished(stream) = server.events[1] {
-                assert(stream == id)
-            } else {
-                fail("valid request must finish")
             }
             assert(!received_reset(client, id, 0x10e))
             answer(mut server, id, 200, list.new(), true)
@@ -575,8 +570,8 @@ fn early_hints_shared_body_and_goaway() -> Result[(), ()] {
     connected(mut server, false)
     let id = client_get(mut client)
     settle(mut client, mut server, 1000000)
-    assert(list.len(server.events) == 2)
-    if let Requested(s, req) = server.events[0] {
+    assert(list.len(server.events) == 1)
+    if let Requested(s, req, true) = server.events[0] {
         assert(s == id && req.method == b"GET" && req.path == Some(b"/"))
     } else {
         fail("missing request")
@@ -882,7 +877,7 @@ fn extended_connect_refuses_websocket_and_accepts_webtransport() -> Result[(), (
     let wt_id = client_request(mut client, wt, false)
     settle(mut client, mut server, 3000000)
     assert(list.len(server.events) == 1)
-    if let Requested(s, req) = server.events[0] {
+    if let Requested(s, req, false) = server.events[0] {
         assert(s == wt_id && req.method == b"CONNECT" && req.protocol == Some(b"webtransport"))
     } else {
         fail("expected Requested for :protocol=webtransport")
@@ -988,6 +983,69 @@ fn body_is_reported_only_when_there_is_more_to_read() -> Result[(), ()] {
     assert(read_body(mut server, id, mut rest) == 60)
     let Finished(_) = server.events[0] else {
         fail("the upload did not finish")
+    }
+    Ok(())
+}
+
+fn said(side: Side) -> List[String] {
+    let mut out: List[String] = list.new()
+    for ev in side.events {
+        list.push(
+            mut out,
+            match ev {
+                Requested(_, _, true) => "requested, ended",
+                Requested(..) => "requested",
+                Finished(_) => "finished",
+                Cancelled(_, 0x10e) => "malformed",
+                _ => "other",
+            },
+        )
+    }
+    take out
+}
+
+/// Requested says that the request ended only when nothing can follow its headers. Each case is
+/// what arrives, one packet a part, whether the last part ends the stream, and what is reported.
+@test
+fn a_request_ends_with_its_headers_or_later() -> Result[(), ()] {
+    let whole = stream.headers(get())
+    let mut sized = get()
+    list.push(mut sized, f(b"content-length", b"3"))
+    let promised = stream.headers(sized)
+    let n = list.len(whole)
+    let cases: List[
+        (List[Bytes], bool, List[String]),
+    ] = [
+        ([clone(whole)], true, ["requested, ended"]),
+        ([clone(whole)], false, ["requested"]),
+        ([clone(whole), b""], true, ["requested", "finished"]),
+        (
+            [
+                clone(list.slice(whole, 0, 1)),
+                clone(list.slice(whole, 1, n - 1)),
+                clone(list.slice(whole, n - 1, n)),
+            ],
+            true,
+            ["requested, ended"],
+        ),
+        ([clone(whole), b"\x00", b"\x00"], true, ["requested", "finished"]),
+        ([clone(whole), b"\x21\x00"], true, ["requested", "finished"]),
+        ([clone(promised)], true, ["malformed"]),
+        ([clone(promised), b""], true, ["requested", "malformed"]),
+    ]
+    for (parts, fin, expected) in cases {
+        let (c0, s0) = peers()
+        let mut client = take c0
+        let mut server = take s0
+        settle(mut client, mut server, 1)
+        connected(mut client, true)
+        connected(mut server, false)
+        let id = result.unwrap(quic.open(mut client.q, option.unwrap(client.handle), true))
+        for i in 0u64 .. list.len(parts) {
+            raw_send(mut client, id, parts[i], fin && i + 1 == list.len(parts))
+            settle(mut client, mut server, (i + 1) * 1000000)
+        }
+        assert(said(server) == expected)
     }
     Ok(())
 }
@@ -1372,7 +1430,7 @@ fn goaway_cutoff_admits_below_and_refuses_at_or_above() -> Result[(), ()] {
         fail("missing server")
     }
     for ev in server.events {
-        if let Requested(id, _) = ev {
+        if let Requested(id, ..) = ev {
             assert(id == below)
         }
     }
@@ -1495,7 +1553,7 @@ fn h3_handler_work_stays_bounded_under_reset_floods() -> Result[(), ()] {
             settle(mut client, mut server, now)
             now += 1000000
             while seen_events < list.len(server.events) {
-                if let Requested(id, _) = server.events[seen_events] {
+                if let Requested(id, ..) = server.events[seen_events] {
                     list.push(mut live, id)
                 }
                 seen_events += 1
@@ -1551,7 +1609,7 @@ fn extended_connect_setting_controls_wire_and_admission() -> Result[(), ()] {
         settle(mut client, mut server, 2000000)
         assert(list.len(server.events) == 1)
         if enabled {
-            if let Requested(stream, req) = server.events[0] {
+            if let Requested(stream, req, false) = server.events[0] {
                 assert(stream == id && req.protocol == Some(b"webtransport"))
             } else {
                 fail("enabled Extended CONNECT did not reach a handler")
@@ -1764,7 +1822,7 @@ fn run_simultaneous_uploads(uploads: u64, size: u64, chunk_size: u64, gets: u64,
         for ev in sev {
             match ev {
                 Cancelled(..) => fail("server cancelled an upload stream"),
-                Finished(id) => {
+                Requested(id, _, true) => {
                     for g in 0u64 .. gets {
                         if get_ids[g] == id {
                             answer(mut server, id, 200, list.new(), false)
@@ -1772,6 +1830,8 @@ fn run_simultaneous_uploads(uploads: u64, size: u64, chunk_size: u64, gets: u64,
                             release_slot(mut server, id)
                         }
                     }
+                },
+                Finished(id) => {
                     for i in 0u64 .. uploads {
                         if upload_ids[i] == id {
                             assert(received[i] == size)

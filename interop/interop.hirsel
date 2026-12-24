@@ -164,17 +164,31 @@ fn report(mut s: Side, i: u64, out: Stdout) waits {
     say(out, "finished")
 }
 
+/// Answer a complete request with its own fields and body. finish_answers sends its trailers.
+fn echo(mut s: Side, mut h: h3.Connection, id: quic.StreamId) {
+    let i = option.unwrap(find(s.exchanges, id))
+    s.exchanges[i].answering = true
+    let x = s.exchanges[i]
+    result.unwrap(h3.respond(mut h, mut s.q, id, 200, x.fields, false))
+    result.unwrap(h3.send_data(mut h, mut s.q, id, payload(x.body), false))
+}
+
 fn handle(mut s: Side, mut h: h3.Connection, take first: List[h3.Event], out: Stdout) waits {
     let mut batch = take first
     while list.len(batch) > 0 {
         let mut more: List[h3.Event] = list.new()
         for event in batch {
             match event {
-                Requested(id, request) if request.path == Some(b"/refused") => {
+                Requested(id, request, _) if request.path == Some(b"/refused") => {
                     result.unwrap(h3.respond(mut h, mut s.q, id, 413, list.new(), true))
                     result.unwrap(h3.release(mut h, mut s.q, id))
                 },
-                Requested(id, request) => track(mut s, id, request.fields),
+                Requested(id, request, end) => {
+                    track(mut s, id, request.fields)
+                    if end {
+                        echo(mut s, mut h, id)
+                    }
+                },
                 Responded(id, head) => {
                     track(mut s, id, list.new())
                     say(out, "head \(head.status)")
@@ -201,10 +215,7 @@ fn handle(mut s: Side, mut h: h3.Connection, take first: List[h3.Event], out: St
                     if s.client {
                         report(mut s, i, out)
                     } else {
-                        s.exchanges[i].answering = true
-                        let x = s.exchanges[i]
-                        result.unwrap(h3.respond(mut h, mut s.q, id, 200, x.fields, false))
-                        result.unwrap(h3.send_data(mut h, mut s.q, id, payload(x.body), false))
+                        echo(mut s, mut h, id)
                     }
                 },
                 Cancelled(id, code) => {

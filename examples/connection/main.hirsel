@@ -191,7 +191,7 @@ pub fn exchange(n: Net, clock: Clock, random: Random) -> Result[(u16, Bytes), h3
         }
         if let Some(mut h) = server.h {
             for event in server.out {
-                if let Finished(id) = event {
+                if let Requested(id, _, true) = event {
                     h3.respond(mut h, mut server.q, id, 200, list.new(), false)?
                     let _ = h3.send_data(
                         mut h,

@@ -33,8 +33,9 @@ pub fn defaults() -> Limits noalloc {
     )
 }
 
+/// Requested says whether the request ended with its headers. If it did, no Finished follows.
 pub type Event =
-    Requested(quic.StreamId, message.Request)
+    Requested(quic.StreamId, message.Request, bool)
     | Informational(quic.StreamId, message.Response)
     | Responded(quic.StreamId, message.Response)
     | Body(quic.StreamId, u64)
@@ -757,6 +758,7 @@ pub fn release(mut h: Connection, mut e: quic.Endpoint, id: quic.StreamId) -> Re
     Ok(())
 }
 
+/// Returns whether more of the message can follow now.
 fn consume_headers(
     mut h: Connection,
     mut e: quic.Endpoint,
@@ -818,6 +820,10 @@ fn consume_headers(
                     return Error(malformed)
                 }
                 h.exchanges[k].remaining = message.content_length(req.fields) ?=> |_| malformed
+                let end = stream.at_end(h.exchanges[k].reader)
+                if end && option.unwrap_or(h.exchanges[k].remaining, 0) != 0 {
+                    return Error(malformed)
+                }
                 let p = match h.exchanges[k].priority {
                     Some(p) => p,
                     None => request_priority(req.fields),
@@ -832,7 +838,11 @@ fn consume_headers(
                         None => n,
                     },
                 )
-                list.push(mut events, Requested(id, take req))
+                list.push(mut events, Requested(id, take req, end))
+                if end {
+                    h.exchanges[k].phase = End
+                    return Ok(false)
+                }
             }
             h.exchanges[k].phase = Content
         },
@@ -1264,64 +1274,62 @@ fn receive_ended(h: Connection, id: quic.StreamId) -> bool noalloc {
     false
 }
 
-fn receives(
+fn take_event(
     mut h: Connection,
     mut e: quic.Endpoint,
-    input: List[quic.Event],
+    ev: quic.Event,
     mut events: List[Event],
 ) -> Result[(), u64] {
     let c = h.handle
-    for ev in input {
-        match ev {
-            Opened(c: conn, s: id, ..) if conn == c => opened(mut h, mut e, id)?,
-            Readable(c: conn, s: id, ..) if conn == c => {
-                let quic.StreamId(n) = id
-                if n & 2 != 0 {
-                    read_uni(mut h, mut e, id, mut events)?
-                } else {
-                    handle_read(mut h, mut e, id, mut events)?
-                }
-            },
-            Writable(conn, id) if conn == c => {
-                // QUIC refuses these bytes once the peer has stopped the stream or closed the
-                // connection. The event that says so comes later in the input and ends the call.
-                if let Ok(true) = flush_prefix(mut h, mut e, id) {
-                    if let Some(k) = find(h, id) {
-                        let _ = flush_body(mut h, mut e, k)
-                    }
-                }
-            },
-            Acked(conn, id) if conn == c => {
+    match ev {
+        Opened(c: conn, s: id, ..) if conn == c => opened(mut h, mut e, id)?,
+        Readable(c: conn, s: id, ..) if conn == c => {
+            let quic.StreamId(n) = id
+            if n & 2 != 0 {
+                read_uni(mut h, mut e, id, mut events)?
+            } else {
+                handle_read(mut h, mut e, id, mut events)?
+            }
+        },
+        Writable(conn, id) if conn == c => {
+            // QUIC refuses these bytes once the peer has stopped the stream or closed the
+            // connection. The event that says so comes later in the input and ends the call.
+            if let Ok(true) = flush_prefix(mut h, mut e, id) {
                 if let Some(k) = find(h, id) {
-                    h.exchanges[k].tx_done = true
-                    finish_exchange(mut h, k)
+                    let _ = flush_body(mut h, mut e, k)
                 }
-            },
-            Reset(c: conn, s: id, code: code, ..) if conn == c => {
-                if !receive_ended(h, id) {
-                    aborted(mut h, mut e, id, code, mut events)?
-                }
-            },
-            Stopped(c: conn, s: id, code: code, ..) if conn == c => {
-                match find(h, id) {
-                    Some(k) if h.client && code == wire.H3_NO_ERROR => end_upload(mut h, k),
-                    _ => aborted(mut h, mut e, id, code, mut events)?,
-                }
-            },
-            Closed(conn, _) if conn == c => {
-                for x in h.exchanges {
-                    list.push(mut events, Cancelled(x.id, wire.H3_REQUEST_CANCELLED))
-                }
-                list.clear(mut h.exchanges)
-                qpack.clear_blocked(mut h.decode)
-                list.clear(mut h.prefaces)
-                list.clear(mut h.prefixes)
-                list.clear(mut h.feedback)
-                list.clear(mut h.updates)
-                h.queued = 0
-            },
-            _ => (),
-        }
+            }
+        },
+        Acked(conn, id) if conn == c => {
+            if let Some(k) = find(h, id) {
+                h.exchanges[k].tx_done = true
+                finish_exchange(mut h, k)
+            }
+        },
+        Reset(c: conn, s: id, code: code, ..) if conn == c => {
+            if !receive_ended(h, id) {
+                aborted(mut h, mut e, id, code, mut events)?
+            }
+        },
+        Stopped(c: conn, s: id, code: code, ..) if conn == c => {
+            match find(h, id) {
+                Some(k) if h.client && code == wire.H3_NO_ERROR => end_upload(mut h, k),
+                _ => aborted(mut h, mut e, id, code, mut events)?,
+            }
+        },
+        Closed(conn, _) if conn == c => {
+            for x in h.exchanges {
+                list.push(mut events, Cancelled(x.id, wire.H3_REQUEST_CANCELLED))
+            }
+            list.clear(mut h.exchanges)
+            qpack.clear_blocked(mut h.decode)
+            list.clear(mut h.prefaces)
+            list.clear(mut h.prefixes)
+            list.clear(mut h.feedback)
+            list.clear(mut h.updates)
+            h.queued = 0
+        },
+        _ => (),
     }
     Ok(())
 }
@@ -1344,7 +1352,20 @@ pub fn receive(
     input: List[quic.Event],
     mut events: List[Event],
 ) -> Result[(), u64] {
-    let outcome = receives(mut h, mut e, input, mut events)
+    for ev in input {
+        receive_event(mut h, mut e, ev, mut events)?
+    }
+    Ok(())
+}
+
+/// Like receive, for one QUIC event.
+pub fn receive_event(
+    mut h: Connection,
+    mut e: quic.Endpoint,
+    input: quic.Event,
+    mut events: List[Event],
+) -> Result[(), u64] {
+    let outcome = take_event(mut h, mut e, input, mut events)
     close_on_error(h.handle, mut e, outcome)
 }
 

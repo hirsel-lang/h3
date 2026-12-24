@@ -68,7 +68,7 @@ fn module_headers(dynamic: bool) -> (u64, u64) {
     for tick in 2u64 .. 200 {
         settle(mut client, mut server, tick * 1000000)
         while list.len(server.events) != 0 {
-            if let Requested(id, req) = list.remove(mut server.events, 0) {
+            if let Requested(id, req, true) = list.remove(mut server.events, 0) {
                 let quic.StreamId(raw) = id
                 let i = raw / 4
                 let expected = module_request(i)
@@ -162,16 +162,12 @@ fn qpack_request_waits_for_the_complete_encoder_instruction() -> Result[(), ()] 
     raw_send(mut client, encoder, b"y", false)
     settle(mut client, mut server, 3000000)
     check_blocked(server, None)
-    if let Requested(id, req) = server.events[0] {
+    if let Requested(id, req, true) = server.events[0] {
         assert(id == request && req.fields == list_f1(f(b"x", b"y")))
     } else {
         fail("expected unblocked request")
     }
-    if let Finished(id) = server.events[1] {
-        assert(id == request)
-    } else {
-        fail("expected the blocked request to finish")
-    }
+    assert(list.len(server.events) == 1)
     Ok(())
 }
 
@@ -216,7 +212,7 @@ fn blocked_sections_remain_observable_and_can_be_reset() -> Result[(), ()] {
     settle(mut client, mut server, 4000000)
     check_blocked(server, Some((request, 2)))
     assert(list.len(server.events) == 1)
-    if let Requested(id, req) = server.events[0] {
+    if let Requested(id, req, false) = server.events[0] {
         assert(id == request && req.fields == list_f1(f(b"x", b"y")))
     } else {
         fail("expected the request before the blocked trailers")

@@ -1,5 +1,11 @@
 # Changelog
 
+## h3 3.0.0 and h3_server 2.0.0
+
+- `Requested(id, request, end)` says whether the request ended with its headers. If `end` is true, no `Finished` follows, so a server can answer at once from the request it was given. A server that waited for `Finished` must also answer on `end`.
+- A request that ends with its headers and promises a body in `content-length` is malformed before it reaches the handler. Before, `Requested` came first and `Cancelled` after it.
+- `h3.receive_event` takes one QUIC event. `h3_server` uses it and no longer makes lists for each event.
+
 ## h3 2.0.7 and h3_server 1.0.9
 
 - A server unit waits for its next real deadline. Before, it woke every 5 ms while it had recent traffic, so a lone request cost about ten receive calls. A drain reaches a unit with open connections within 100 ms, and an idle one at once.

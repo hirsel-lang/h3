@@ -29,8 +29,10 @@ is refused, because one program holds one `quic`.
 ## Use
 
 Call `h3.start` on a QUIC connection negotiated with ALPN `h3`. Feed that
-connection's QUIC events to `h3.receive`. The server receives a decoded request,
-and the client receives informational and final response fields separately.
+connection's QUIC events to `h3.receive`, or one at a time to `h3.receive_event`.
+The server receives a decoded request in `Requested(id, request, end)`. When `end` is
+true the request ended with its headers, and no `Finished` follows.
+The client receives informational and final response fields separately.
 Read a body as it arrives with `h3.read_data`; one call takes all the DATA that has
 arrived and fits. Use `h3.respond` for response headers,
 including 103 Early Hints, and `h3.send_data` to queue a shared payload slice.
