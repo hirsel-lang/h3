@@ -1,5 +1,9 @@
 # Changelog
 
+## 6.0.1
+
+- Move to `hirsel.ai/quic` 3.0.1 (`h3_server` 5.0.1).
+
 ## h3 6.0.0 and h3_server 5.0.0
 
 - Use QUIC 3.0.0. A program that uses `quic` beside `h3` moves to it too. The API of `h3` is otherwise unchanged.
