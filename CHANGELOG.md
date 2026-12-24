@@ -1,5 +1,16 @@
 # Changelog
 
+## h3 4.1.0 and h3_server 3.0.1
+
+- `h3.finish_with` answers a request with its status, fields and whole body in one call. What fits leaves as one write that also ends the stream, and the library sends the rest as room returns. `h3.respond` and `h3.send_data` remain for replies whose body is not there yet.
+- Use QUIC 1.10.0.
+
+## h3 4.0.0 and h3_server 3.0.0
+
+- A field list is an `h3.qpack.Fields`, which holds all names and values in one buffer. It replaces the list of fields in requests, responses and trailers, in both directions.
+- `message.Request` is opaque. Its method, path, authority, scheme and protocol are views into its fields.
+- `h3.recycle` takes a batch of events back after you have read it, so the next request on the connection reuses its field storage.
+
 ## h3 3.0.0 and h3_server 2.0.0
 
 - `Requested(id, request, end)` says whether the request ended with its headers. If `end` is true, no `Finished` follows, so a server can answer at once from the request it was given. A server that waited for `Finished` must also answer on `end`.

@@ -43,6 +43,8 @@ The client receives informational and final response fields separately.
 Read a body as it arrives with `h3.read_data`; one call takes all the DATA that has
 arrived and fits. Use `h3.respond` for response headers,
 including 103 Early Hints, and `h3.send_data` to queue a shared payload slice.
+If the whole body is ready, `h3.finish_with` sends the headers, the body and the end of the
+stream in one call. It copies the body and keeps whatever does not fit yet.
 On the server, call `h3.release` once the handler finishes, including after a
 cancellation. Stream closure alone cannot replenish a handler's slot.
 A request body still arriving is then stopped with `H3_NO_ERROR`; the response

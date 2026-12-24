@@ -1973,6 +1973,70 @@ fn simultaneous_large_uploads_all_finish_under_tight_windows() -> Result[(), ()]
     Ok(())
 }
 
+/// bug: Where the peer's window ends inside a whole reply, bytes are lost, sent twice or sent out
+/// of order, or the stream ends before the body does.
+/// oracle: RFC 9114 section 4.1. The client gets the same fields, body and single end wherever the
+/// window of 1,024 bytes ends: in the head, in the DATA frame's head, in the body or past them, and
+/// also when an interim response still waits for the window.
+@test
+fn a_whole_reply_arrives_wherever_the_window_ends() -> Result[(), ()] {
+    let mut tuning = transport()
+    tuning.initial_max_stream_data = 1024
+    let (c0, s0) = peers_with_transport(take tuning)
+    let mut client = take c0
+    let mut server = take s0
+    settle(mut client, mut server, 1)
+    let mut limits = h3.defaults()
+    limits.qpack_max_table_capacity = 0
+    connected_with_limits(mut client, true, limits)
+    connected(mut server, false)
+    let mut now = 1000000u64
+    let body = upload_chunk(3, 0, 70)
+    for hinted in [false, true] {
+        for padding in 900u64 .. 1030 {
+            let id = client_get(mut client)
+            settle(mut client, mut server, now)
+            // The Huffman code for '~' is longer than eight bits, so it goes as it is.
+            let mut long: Bytes = list.with_capacity(padding)
+            list.fill(mut long, padding, b'~')
+            let fields = list_f1(f(b"x-padding", long))
+            if hinted {
+                answer(mut server, id, 103, fields, false)
+            }
+            if let Some(mut conn) = server.h {
+                result.unwrap(h3.finish_with(mut conn, mut server.q, id, 200, flat(fields), body))
+            }
+            release_slot(mut server, id)
+            let mut got: Bytes = list.with_capacity(256)
+            let mut heads = 0u64
+            let mut ends = 0u64
+            for _ in 0u64 .. 8 {
+                now += 1000000
+                settle(mut client, mut server, now)
+                if ends == 0 {
+                    let _ = read_body(mut client, id, mut got)
+                }
+                while list.len(client.events) > 0 {
+                    match list.remove(mut client.events, 0) {
+                        Responded(_, r) => {
+                            assert(r.status == 200 && listed(r.fields, 1) == fields)
+                            heads += 1
+                        },
+                        Finished(_) => {
+                            assert(got == body)
+                            ends += 1
+                        },
+                        Cancelled(..) => fail("a reply was cut short"),
+                        _ => (),
+                    }
+                }
+            }
+            assert(heads == 1 && ends == 1 && got == body)
+        }
+    }
+    Ok(())
+}
+
 /// The peer grants 16 KiB for the whole connection, far less than each stream's window or
 /// the local send memory. QUIC queues responses past that credit until its queue is full.
 fn peers_short_of_credit() -> (Side, Side) {

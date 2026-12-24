@@ -37,6 +37,7 @@ jobs:
         hirsel.ai/h3@4/laws/a_later_frame_over_content_length_cancels_after_the_bytes_before_it
         hirsel.ai/h3@4/laws/a_request_ends_with_its_headers_or_later
         hirsel.ai/h3@4/laws/a_stop_that_arrives_with_room_to_write_ends_only_its_own_call
+        hirsel.ai/h3@4/laws/a_whole_reply_arrives_wherever_the_window_ends
         hirsel.ai/h3@4/laws/absprio_scheduler_and_parser_match_rfc_9218
         hirsel.ai/h3@4/laws/an_upload_reset_between_frames_never_finishes
         hirsel.ai/h3@4/laws/an_indexed_field_is_judged_like_a_literal_one
