@@ -12,7 +12,7 @@ pub type Limits {
     qpack_table_cap: u32,
     qpack_pending_sections: u32,
     queued_prefix_bytes: u32,
-    skip_scratch_bytes: u32,
+
     enable_connect_protocol: bool
 }
 
@@ -28,7 +28,7 @@ pub fn defaults() -> Limits noalloc {
         qpack_table_cap: int.narrow(qpack.DEFAULT_DYNAMIC_CAP),
         qpack_pending_sections: 128,
         queued_prefix_bytes: 262144,
-        skip_scratch_bytes: 4096,
+
         enable_connect_protocol: false,
     )
 }
@@ -112,6 +112,7 @@ pub opaque type Connection {
     exchanges: List[Exchange],
     out: Outbox,
     spare: Option[qpack.Fields],
+    reading: Option[Bytes],
     frame: Bytes,
     instructions: Bytes,
     shared_limit: u64,
@@ -302,6 +303,7 @@ pub fn start(
         exchanges: list.new(),
         out: Outbox(limit: u32_size(limits.queued_prefix_bytes), prefixes: list.new(), queued: 0),
         spare: None,
+        reading: None,
         frame: list.new(),
         instructions: list.new(),
         shared_limit: shared_limit(quic.send_room(e, handle)),
@@ -481,24 +483,26 @@ pub fn set_default_priority(
 
 fn request_priority(fields: qpack.Fields) -> http_wire.priority.Priority {
     let mut first: Option[u64] = None
-    let mut combined: Bytes = list.new()
+    let mut combined: Option[Bytes] = None
     for i in 0u64 .. qpack.count(fields) {
         if qpack.name(fields, i) != string.as_bytes("priority") {
             continue
         }
         let value = qpack.value(fields, i)
         if let Some(n) = first {
-            if list.len(combined) == 0 {
-                list.append(mut combined, qpack.value(fields, n))
+            if option.is_none(combined) {
+                combined = Some(clone(qpack.value(fields, n)))
             }
-            list.push(mut combined, b',')
-            list.append(mut combined, value)
+            if let Some(mut joined) = combined {
+                list.push(mut joined, b',')
+                list.append(mut joined, value)
+            }
         } else if list.len(value) != 0 {
             first = Some(i)
         }
     }
-    if list.len(combined) != 0 {
-        return http_wire.priority.parse(combined)
+    if let Some(joined) = combined {
+        return http_wire.priority.parse(joined)
     }
     if let Some(n) = first {
         return http_wire.priority.parse(qpack.value(fields, n))
@@ -855,12 +859,13 @@ pub fn recycle(mut h: Connection, mut events: List[Event]) noalloc {
     }
 }
 
-/// Returns whether more of the message can follow now.
+/// Returns whether more of the message can follow now. A section that waits for the QPACK table
+/// takes its storage along.
 fn consume_headers(
     mut h: Connection,
     mut e: quic.Endpoint,
     k: u64,
-    take section: Bytes,
+    mut section: Bytes,
     mut events: List[Event],
 ) -> Result[bool, stream.Fault] {
     let id = h.exchanges[k].id
@@ -882,7 +887,7 @@ fn consume_headers(
     match decoded {
         Ok(Waiting) => {
             keep_fields(mut h, take fields)
-            h.exchanges[k].waiting = Some(take section)
+            h.exchanges[k].waiting = Some(replace(mut section, list.new()))
             return Ok(false)
         },
         Error(TooLarge) => return Error(StreamFault(wire.H3_MESSAGE_ERROR)),
@@ -964,12 +969,31 @@ fn message_readable(
     k: u64,
     mut events: List[Event],
 ) -> Result[(), stream.Fault] {
-    let id = h.exchanges[k].id
     if let End = h.exchanges[k].phase {
         return Ok(())
     }
+    let mut buf = match replace(mut h.reading, None) {
+        Some(take kept) => kept,
+        None => list.with_capacity(256),
+    }
+    let read = read_message(mut h, mut e, k, mut buf, mut events)
+    if list.capacity(buf) <= SPARE_BYTES {
+        h.reading = Some(take buf)
+    }
+    read
+}
+
+fn read_message(
+    mut h: Connection,
+    mut e: quic.Endpoint,
+    k: u64,
+    mut buf: Bytes,
+    mut events: List[Event],
+) -> Result[(), stream.Fault] {
+    let id = h.exchanges[k].id
     if let Some(take section) = replace(mut h.exchanges[k].waiting, None) {
-        if !consume_headers(mut h, mut e, k, take section, mut events)? {
+        buf = take section
+        if !consume_headers(mut h, mut e, k, mut buf, mut events)? {
             return Ok(())
         }
     }
@@ -980,8 +1004,8 @@ fn message_readable(
             h.handle,
             id,
             u32_size(h.limits.encoded_headers_bytes),
-            u32_size(h.limits.skip_scratch_bytes),
             None,
+            mut buf,
         )? {
             Pending => return Ok(()),
             Finished => {
@@ -997,8 +1021,8 @@ fn message_readable(
                 list.push(mut events, Finished(id))
                 return Ok(())
             },
-            Headers(take section) => {
-                if !consume_headers(mut h, mut e, k, take section, mut events)? {
+            Headers => {
+                if !consume_headers(mut h, mut e, k, mut buf, mut events)? {
                     return Ok(())
                 }
             },

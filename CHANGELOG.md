@@ -1,5 +1,12 @@
 # Changelog
 
+## h3 5.0.0 and h3_server 4.0.0
+
+- `Limits.skip_scratch_bytes` is gone. A connection reads headers and skipped frames through one working buffer, which it keeps up to 1 KiB.
+- `h3.stream.next` puts a header section in a buffer its caller passes, and `Headers` no longer carries one. The reader keeps frame heads in place and allocates only for a section that arrives in pieces.
+- Reading a small request allocates nothing for its frames or its priority.
+- Use QUIC 2.0.0. A program that uses `quic` beside `h3` moves to it too.
+
 ## h3 4.1.0 and h3_server 3.0.1
 
 - `h3.finish_with` answers a request with its status, fields and whole body in one call. What fits leaves as one write that also ends the stream, and the library sends the rest as room returns. `h3.respond` and `h3.send_data` remain for replies whose body is not there yet.
