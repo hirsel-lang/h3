@@ -57,8 +57,15 @@ fn finish_request(
     mut e: quic.Endpoint,
     id: quic.StreamId,
 ) -> Result[(), h3.Error] {
-    h3.respond(mut h, mut e, id, int.narrow(200 + state.index), list.new(), true)?
+    h3.respond(mut h, mut e, id, int.narrow(200 + state.index), h3.qpack.empty_fields(), true)?
     h3.release(mut h, mut e, id)
+}
+
+fn asks(r: h3.message.Request, path: Bytes) -> bool {
+    let Some(asked) = h3.message.path(r) else {
+        return false
+    }
+    asked == path
 }
 
 fn answer_request(
@@ -77,15 +84,15 @@ fn answer_request(
             if state.lose {
                 fail("handler terminated")
             }
-            if r.path == Some(b"/close") {
+            if asks(r, b"/close") {
                 quic.close(mut e, c, h3.wire.H3_NO_ERROR, b"")
                 return Ok(())
             }
-            if r.path == Some(b"/refused") {
+            if asks(r, b"/refused") {
                 return Error(Capacity)
             }
-            if r.path == Some(b"/wait") {
-                h3.respond(mut h, mut e, id, 103, list.new(), false)?
+            if asks(r, b"/wait") {
+                h3.respond(mut h, mut e, id, 103, h3.qpack.empty_fields(), false)?
             }
             if end {
                 finish_request(state, mut h, mut e, id)?
@@ -393,8 +400,7 @@ fn response(mut peer: Peer, stream: quic.StreamId, status: u16) waits {
 }
 
 fn wait_request(mut peer: Peer) -> quic.StreamId waits {
-    let mut fields = get()
-    fields[3] = f(b":path", b"/wait")
+    let fields = get(b"/wait")
     let id = client_request(mut peer.side, fields, false)
     loop {
         turn(mut peer)
@@ -599,8 +605,7 @@ fn drains_after_quic_retires_a_handle(
     let id = client_get(mut live.side)
     response(mut live, id, 200)
     let mut gone = online(n, clock, address, 1)
-    let mut fields = get()
-    fields[3] = f(b":path", b"/close")
+    let fields = get(b"/close")
     let _ = client_request(mut gone.side, fields, false)
     let mut closed = false
     while !closed {
@@ -892,8 +897,7 @@ fn a_handler_error_ends_only_its_own_request(
     result.unwrap(channel.receive(ready))
     let mut peer = online(n, clock, address, 0)
     let waiting = wait_request(mut peer)
-    let mut fields = get()
-    fields[3] = f(b":path", b"/refused")
+    let fields = get(b"/refused")
     // More requests than the peer may have open at once: each gives its slot back.
     for _ in 0u64 .. 8 {
         let refused = client_request(mut peer.side, fields, true)

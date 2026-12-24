@@ -1,19 +1,56 @@
 //! HTTP/3 request and response header message types and validation.
 
-/// The field section of an HTTP request, before any body data.
-pub type Request {
-    method: Bytes,
-    scheme: Option[Bytes],
-    authority: Option[Bytes],
-    path: Option[Bytes],
-    protocol: Option[Bytes],
-    fields: List[qpack.Field]
+/// The valid field section of an HTTP request, before any body data.
+pub opaque type Request {
+    fields: qpack.Fields,
+    head: RequestHead
 }
 
-/// An informational or final response's field section.
+pub fn method(r: Request) -> View[Bytes] in r noalloc {
+    qpack.value(r.fields, r.head.method)
+}
+
+pub fn scheme(r: Request) -> Option[View[Bytes]] in r noalloc {
+    optional(r.fields, r.head.scheme)
+}
+
+pub fn authority(r: Request) -> Option[View[Bytes]] in r noalloc {
+    optional(r.fields, r.head.authority)
+}
+
+pub fn path(r: Request) -> Option[View[Bytes]] in r noalloc {
+    optional(r.fields, r.head.path)
+}
+
+pub fn protocol(r: Request) -> Option[View[Bytes]] in r noalloc {
+    optional(r.fields, r.head.protocol)
+}
+
+/// The whole section. Its pseudo-header fields come before index first_regular.
+pub fn fields(r: Request) -> View[qpack.Fields] in r noalloc {
+    view r.fields
+}
+
+pub fn first_regular(r: Request) -> u64 noalloc {
+    r.head.count
+}
+
+pub fn into_fields(take r: Request) -> qpack.Fields noalloc {
+    let Request(fields: take all, ..) = take r
+    take all
+}
+
+fn optional(f: qpack.Fields, at: Option[u64]) -> Option[View[Bytes]] in f noalloc {
+    match at {
+        Some(i) => Some(qpack.value(f, i)),
+        None => None,
+    }
+}
+
+/// An informational or final response's field section. Its first field is `:status`.
 pub type Response {
     status: u16,
-    fields: List[qpack.Field]
+    fields: qpack.Fields
 }
 
 pub type MessageError = Malformed | UnsupportedConnect
@@ -143,19 +180,20 @@ pkg fn regular(name: Bytes, value: Bytes) -> bool noalloc {
 
 /// RFC 9114 §4.2 and §4.3 checks shared by both roles and trailers. Bit i of valid vouches
 /// for field i: regular accepts it.
-fn field_prefix(fields: List[qpack.Field], valid: u64) -> Result[u64, MessageError] noalloc {
+fn field_prefix(fields: qpack.Fields, valid: u64) -> Result[u64, MessageError] noalloc {
     let mut pseudo = 0u64
-    for i in 0u64 .. list.len(fields) {
+    for i in 0u64 .. qpack.count(fields) {
         if i < 64 && (valid >> i) & 1 == 1 {
             continue
         }
-        let f = fields[i]
-        if list.len(f.name) > 0 && f.name[0] == b':' {
-            if i != pseudo || !allowed(list.slice(f.name, 1, list.len(f.name)), f.value) {
+        let name = qpack.name(fields, i)
+        let value = qpack.value(fields, i)
+        if list.len(name) > 0 && name[0] == b':' {
+            if i != pseudo || !allowed(list.slice(name, 1, list.len(name)), value) {
                 return Error(Malformed)
             }
             pseudo += 1
-        } else if !regular(f.name, f.value) {
+        } else if !regular(name, value) {
             return Error(Malformed)
         }
     }
@@ -174,10 +212,10 @@ pkg type RequestHead {
 
 fn set_once(
     mut slot: Option[u64],
-    fields: List[qpack.Field],
+    fields: qpack.Fields,
     i: u64,
 ) -> Result[(), MessageError] noalloc {
-    if slot != None || list.len(fields[i].value) == 0 {
+    if slot != None || list.len(qpack.value(fields, i)) == 0 {
         return Error(Malformed)
     }
     slot = Some(i)
@@ -222,20 +260,20 @@ fn http_scheme(scheme: Bytes) -> bool {
 
 /// RFC 9114 §4.3.1.
 fn validate_target(
-    fields: List[qpack.Field],
+    fields: qpack.Fields,
     method: u64,
     scheme: Option[u64],
     path: Option[u64],
 ) -> Result[(), MessageError] {
     if let Some(s) = scheme {
-        if !valid_scheme(fields[s].value) {
+        if !valid_scheme(qpack.value(fields, s)) {
             return Error(Malformed)
         }
         if let Some(p) = path {
-            let target = fields[p].value
-            let asterisk = target == b"*" && fields[method].value == b"OPTIONS"
+            let target = qpack.value(fields, p)
+            let asterisk = target == b"*" && qpack.value(fields, method) == b"OPTIONS"
             if !unbroken(target)
-                || (http_scheme(fields[s].value) && target[0] != b'/' && !asterisk) {
+                || (http_scheme(qpack.value(fields, s)) && target[0] != b'/' && !asterisk) {
                 return Error(Malformed)
             }
         }
@@ -244,32 +282,32 @@ fn validate_target(
 }
 
 fn validate_authority(
-    fields: List[qpack.Field],
+    fields: qpack.Fields,
     start: u64,
     scheme: Option[u64],
     authority: Option[u64],
 ) -> Result[(), MessageError] {
     let http = match scheme {
-        Some(s) => http_scheme(fields[s].value),
+        Some(s) => http_scheme(qpack.value(fields, s)),
         None => false,
     }
     let mut host: Option[u64] = None
-    for i in start .. list.len(fields) {
-        if fields[i].name == string.as_bytes("host") {
-            if host != None || !std.http_connection_fields.valid_authority(fields[i].value) {
+    for i in start .. qpack.count(fields) {
+        if qpack.name(fields, i) == string.as_bytes("host") {
+            if host != None || !std.http_connection_fields.valid_authority(qpack.value(fields, i)) {
                 return Error(Malformed)
             }
             host = Some(i)
         }
     }
     if let Some(at) = authority {
-        let a = fields[at].value
+        let a = qpack.value(fields, at)
         if !unbroken(a)
             || ((http || scheme == None) && !std.http_connection_fields.valid_authority(a)) {
             return Error(Malformed)
         }
         if let Some(i) = host {
-            if !std.http1.equal_ascii(a, fields[i].value) {
+            if !std.http1.equal_ascii(a, qpack.value(fields, i)) {
                 return Error(Malformed)
             }
         }
@@ -280,7 +318,7 @@ fn validate_authority(
 }
 
 /// Validate a request's field section without copying any of it.
-pkg fn request_head(fields: List[qpack.Field], valid: u64) -> Result[RequestHead, MessageError] {
+pkg fn request_head(fields: qpack.Fields, valid: u64) -> Result[RequestHead, MessageError] {
     let count = field_prefix(fields, valid)?
     let mut method: Option[u64] = None
     let mut scheme: Option[u64] = None
@@ -288,16 +326,16 @@ pkg fn request_head(fields: List[qpack.Field], valid: u64) -> Result[RequestHead
     let mut path: Option[u64] = None
     let mut protocol: Option[u64] = None
     for i in 0u64 .. count {
-        let f = fields[i]
-        if f.name == string.as_bytes(":method") {
+        let name = qpack.name(fields, i)
+        if name == string.as_bytes(":method") {
             set_once(mut method, fields, i)?
-        } else if f.name == string.as_bytes(":scheme") {
+        } else if name == string.as_bytes(":scheme") {
             set_once(mut scheme, fields, i)?
-        } else if f.name == string.as_bytes(":authority") {
+        } else if name == string.as_bytes(":authority") {
             set_once(mut authority, fields, i)?
-        } else if f.name == string.as_bytes(":path") {
+        } else if name == string.as_bytes(":path") {
             set_once(mut path, fields, i)?
-        } else if f.name == string.as_bytes(":protocol") {
+        } else if name == string.as_bytes(":protocol") {
             set_once(mut protocol, fields, i)?
         } else {
             return Error(Malformed)
@@ -306,11 +344,11 @@ pkg fn request_head(fields: List[qpack.Field], valid: u64) -> Result[RequestHead
     let Some(m) = method else {
         return Error(Malformed)
     }
-    if !valid_method(fields[m].value) {
+    if !valid_method(qpack.value(fields, m)) {
         return Error(Malformed)
     }
     validate_target(fields, m, scheme, path)?
-    if fields[m].value == string.as_bytes("CONNECT") {
+    if qpack.value(fields, m) == string.as_bytes("CONNECT") {
         if authority == None {
             return Error(Malformed)
         }
@@ -318,8 +356,8 @@ pkg fn request_head(fields: List[qpack.Field], valid: u64) -> Result[RequestHead
             if scheme == None || path == None {
                 return Error(Malformed)
             }
-            if fields[p].value != string.as_bytes("webtransport")
-                && fields[p].value != string.as_bytes("webtransport-h3") {
+            if qpack.value(fields, p) != string.as_bytes("webtransport")
+                && qpack.value(fields, p) != string.as_bytes("webtransport-h3") {
                 return Error(UnsupportedConnect)
             }
         } else if path != None || scheme != None {
@@ -339,72 +377,40 @@ pkg fn request_head(fields: List[qpack.Field], valid: u64) -> Result[RequestHead
     ))
 }
 
-fn drop_pseudo(mut fields: List[qpack.Field], count: u64) noalloc {
-    let rest = list.len(fields) - count
-    for i in 0u64 .. rest {
-        list.swap(mut fields, i, i + count)
-    }
-    list.truncate(mut fields, rest)
-}
-
-fn take_value(mut fields: List[qpack.Field], at: Option[u64]) -> Option[Bytes] noalloc {
-    match at {
-        Some(i) => Some(replace(mut fields[i].value, list.new())),
-        None => None,
-    }
-}
-
-pub fn request(fields: List[qpack.Field]) -> Result[Request, MessageError] {
+pub fn request(fields: qpack.Fields) -> Result[Request, MessageError] {
     take_request(clone(fields))
 }
 
-/// Like request, but the result keeps the given names and values instead of copies.
-pub fn take_request(take fields: List[qpack.Field]) -> Result[Request, MessageError] {
+/// Like request, but keeps the given fields instead of a copy.
+pub fn take_request(take fields: qpack.Fields) -> Result[Request, MessageError] {
     take_marked_request(take fields, 0)
 }
 
-pkg fn take_marked_request(
-    take fields: List[qpack.Field],
-    valid: u64,
-) -> Result[Request, MessageError] {
+pkg fn take_marked_request(take fields: qpack.Fields, valid: u64) -> Result[Request, MessageError] {
     let head = request_head(fields, valid)?
-    let mut all = take fields
-    let method = replace(mut all[head.method].value, list.new())
-    let scheme = take_value(mut all, head.scheme)
-    let authority = take_value(mut all, head.authority)
-    let path = take_value(mut all, head.path)
-    let protocol = take_value(mut all, head.protocol)
-    drop_pseudo(mut all, head.count)
-    Ok(Request(
-        method: take method,
-        scheme: take scheme,
-        authority: take authority,
-        path: take path,
-        protocol: take protocol,
-        fields: take all,
-    ))
+    Ok(Request(fields: take fields, head: take head))
 }
 
-pub fn response(fields: List[qpack.Field]) -> Result[Response, MessageError] {
+pub fn response(fields: qpack.Fields) -> Result[Response, MessageError] {
     take_response(clone(fields))
 }
 
-/// Like response, but the result keeps the given names and values instead of copies.
-pub fn take_response(take fields: List[qpack.Field]) -> Result[Response, MessageError] {
+/// Like response, but keeps the given fields instead of a copy.
+pub fn take_response(take fields: qpack.Fields) -> Result[Response, MessageError] {
     take_marked_response(take fields, 0)
 }
 
 pkg fn take_marked_response(
-    take fields: List[qpack.Field],
+    take fields: qpack.Fields,
     valid: u64,
 ) -> Result[Response, MessageError] {
     if field_prefix(fields, valid)? != 1
-        || fields[0].name != string.as_bytes(":status")
-        || list.len(fields[0].value) != 3 {
+        || qpack.name(fields, 0) != string.as_bytes(":status")
+        || list.len(qpack.value(fields, 0)) != 3 {
         return Error(Malformed)
     }
     let mut status = 0u16
-    for b in fields[0].value {
+    for b in qpack.value(fields, 0) {
         if b < b'0' || b > b'9' {
             return Error(Malformed)
         }
@@ -414,48 +420,36 @@ pkg fn take_marked_response(
     if status < 100 || status > 599 || status == 101 {
         return Error(Malformed)
     }
-    let mut rest = take fields
-    drop_pseudo(mut rest, 1)
-    Ok(Response(status: status, fields: take rest))
+    Ok(Response(status: status, fields: take fields))
 }
 
-pub fn trailers(fields: List[qpack.Field]) -> Result[(), MessageError] noalloc {
+pub fn trailers(fields: qpack.Fields) -> Result[(), MessageError] noalloc {
     if field_prefix(fields, 0)? != 0 {
         return Error(Malformed)
     }
     Ok(())
 }
 
-fn status_field(status: u16) -> qpack.Field {
-    let mut value = string.new()
-    let n: u64 = int.widen(status)
-    string.push_uint(mut value, n, 10, 3, '0')
-    qpack.Field(name: b":status", value: string.into_bytes(take value))
-}
-
-pub fn push_status(status: u16, mut fields: List[qpack.Field]) {
-    list.push(mut fields, status_field(status))
-}
-
 /// Parse Content-Length without allocating. Repeated values are permitted only when equal.
-pub fn content_length(fields: List[qpack.Field]) -> Result[Option[u64], MessageError] noalloc {
+pub fn content_length(fields: qpack.Fields) -> Result[Option[u64], MessageError] noalloc {
     let mut length: Option[u64] = None
-    for f in fields {
-        if f.name != string.as_bytes("content-length") {
+    for k in 0u64 .. qpack.count(fields) {
+        if qpack.name(fields, k) != string.as_bytes("content-length") {
             continue
         }
+        let value = qpack.value(fields, k)
         let mut i = 0u64
-        let end = list.len(f.value)
+        let end = list.len(value)
         loop {
-            while i < end && (f.value[i] == b' ' || f.value[i] == b'\t') {
+            while i < end && (value[i] == b' ' || value[i] == b'\t') {
                 i += 1
             }
-            if i == end || f.value[i] < b'0' || f.value[i] > b'9' {
+            if i == end || value[i] < b'0' || value[i] > b'9' {
                 return Error(Malformed)
             }
             let mut n = 0u64
-            while i < end && f.value[i] >= b'0' && f.value[i] <= b'9' {
-                let b: u64 = int.widen(f.value[i] - b'0')
+            while i < end && value[i] >= b'0' && value[i] <= b'9' {
+                let b: u64 = int.widen(value[i] - b'0')
                 if n > (0xffffffffffffffff - b) / 10 {
                     return Error(Malformed)
                 }
@@ -468,13 +462,13 @@ pub fn content_length(fields: List[qpack.Field]) -> Result[Option[u64], MessageE
                 }
             }
             length = Some(n)
-            while i < end && (f.value[i] == b' ' || f.value[i] == b'\t') {
+            while i < end && (value[i] == b' ' || value[i] == b'\t') {
                 i += 1
             }
             if i == end {
                 break
             }
-            if f.value[i] != b',' {
+            if value[i] != b',' {
                 return Error(Malformed)
             }
             i += 1

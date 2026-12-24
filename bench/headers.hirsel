@@ -1,37 +1,31 @@
-fn field(name: Bytes, value: Bytes) -> h3.qpack.Field {
-    h3.qpack.Field(name: clone(name), value: clone(value))
-}
-
-fn fields(n: u64) -> List[h3.qpack.Field] {
+fn fields(n: u64) -> h3.qpack.Fields {
     let path = "/static/module-\(n).mjs"
-    let mut out: List[h3.qpack.Field] = list.with_capacity(15)
-    list.push(mut out, field(b":method", b"GET"))
-    list.push(mut out, field(b":scheme", b"https"))
-    list.push(mut out, field(b":authority", b"example.test"))
-    list.push(mut out, field(b":path", string.as_bytes(path)))
-    list.push(mut out, field(b"accept", b"*/*"))
-    list.push(mut out, field(b"accept-encoding", b"gzip, deflate, br"))
-    list.push(mut out, field(b"accept-language", b"en-US,en;q=0.9"))
-    list.push(
+    let mut out: h3.qpack.Fields = h3.qpack.empty_fields()
+    h3.qpack.push(mut out, b":method", b"GET", false)
+    h3.qpack.push(mut out, b":scheme", b"https", false)
+    h3.qpack.push(mut out, b":authority", b"example.test", false)
+    h3.qpack.push(mut out, b":path", string.as_bytes(path), false)
+    h3.qpack.push(mut out, b"accept", b"*/*", false)
+    h3.qpack.push(mut out, b"accept-encoding", b"gzip, deflate, br", false)
+    h3.qpack.push(mut out, b"accept-language", b"en-US,en;q=0.9", false)
+    h3.qpack.push(
         mut out,
-        field(
-            b"user-agent",
-            b"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36",
-        ),
+        b"user-agent",
+        b"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36",
+        false,
     )
-    list.push(
+    h3.qpack.push(
         mut out,
-        field(
-            b"sec-ch-ua",
-            b"\"Browser\";v=\"141\", \"Chromium\";v=\"141\", \"Not.A/Brand\";v=\"24\"",
-        ),
+        b"sec-ch-ua",
+        b"\"Browser\";v=\"141\", \"Chromium\";v=\"141\", \"Not.A/Brand\";v=\"24\"",
+        false,
     )
-    list.push(mut out, field(b"sec-ch-ua-mobile", b"?0"))
-    list.push(mut out, field(b"sec-ch-ua-platform", b"\"Linux\""))
-    list.push(mut out, field(b"sec-fetch-dest", b"script"))
-    list.push(mut out, field(b"sec-fetch-mode", b"cors"))
-    list.push(mut out, field(b"sec-fetch-site", b"same-origin"))
-    list.push(mut out, field(b"referer", b"https://example.test/"))
+    h3.qpack.push(mut out, b"sec-ch-ua-mobile", b"?0", false)
+    h3.qpack.push(mut out, b"sec-ch-ua-platform", b"\"Linux\"", false)
+    h3.qpack.push(mut out, b"sec-fetch-dest", b"script", false)
+    h3.qpack.push(mut out, b"sec-fetch-mode", b"cors", false)
+    h3.qpack.push(mut out, b"sec-fetch-site", b"same-origin", false)
+    h3.qpack.push(mut out, b"referer", b"https://example.test/", false)
     take out
 }
 
@@ -50,7 +44,7 @@ fn upstream_bytes(cap: u64) -> (u64, u64) {
             result.unwrap(h3.qpack.receive_encoder(mut dec, instructions))
                 == list.len(instructions),
         )
-        let mut decoded: List[h3.qpack.Field] = list.new()
+        let mut decoded: h3.qpack.Fields = h3.qpack.empty_fields()
         let mut feedback: Bytes = list.new()
         if let Ok(
             Decoded,

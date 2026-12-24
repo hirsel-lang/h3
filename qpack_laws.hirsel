@@ -4,15 +4,36 @@ fn hex(text: Bytes) -> Bytes {
     take out
 }
 
-fn f(name: Bytes, value: Bytes) -> qpack.Field {
-    qpack.Field(name: clone(name), value: clone(value))
+type Field: key {
+    name: Bytes,
+    value: Bytes
+}
+
+fn f(name: Bytes, value: Bytes) -> Field {
+    Field(name: clone(name), value: clone(value))
+}
+
+fn flat(fields: List[Field]) -> qpack.Fields {
+    let mut out = qpack.empty_fields()
+    for x in fields {
+        qpack.push(mut out, x.name, x.value, false)
+    }
+    take out
+}
+
+fn listed(fields: qpack.Fields, from: u64) -> List[Field] {
+    let mut out: List[Field] = list.new()
+    for i in from .. qpack.count(fields) {
+        list.push(mut out, f(qpack.name(fields, i), qpack.value(fields, i)))
+    }
+    take out
 }
 
 /// RFC 9204 §4.5.1.2 requires Base >= 0. A set sign bit with RIC zero always underflows.
 @test
 fn zero_insert_count_cannot_have_negative_base() -> Result[(), ()] {
     for section in [b"\x00\x80", b"\x00\x81\xd9", b"\x00\xff\x00\xd9"] {
-        let mut fields: List[qpack.Field] = list.new()
+        let mut fields = qpack.empty_fields()
         if let Error(
             Decompression,
         ) = qpack.decode_section(section, 0, list.len(section), 1024, mut fields) {} else {
@@ -22,21 +43,21 @@ fn zero_insert_count_cannot_have_negative_base() -> Result[(), ()] {
     Ok(())
 }
 
-fn list_f1(take a: qpack.Field) -> List[qpack.Field] {
-    let mut out: List[qpack.Field] = list.with_capacity(1)
+fn list_f1(take a: Field) -> List[Field] {
+    let mut out: List[Field] = list.with_capacity(1)
     list.push(mut out, take a)
     take out
 }
 
-fn list_f2(take a: qpack.Field, take b: qpack.Field) -> List[qpack.Field] {
-    let mut out: List[qpack.Field] = list.with_capacity(2)
+fn list_f2(take a: Field, take b: Field) -> List[Field] {
+    let mut out: List[Field] = list.with_capacity(2)
     list.push(mut out, take a)
     list.push(mut out, take b)
     take out
 }
 
-fn list_f3(take a: qpack.Field, take b: qpack.Field, take c: qpack.Field) -> List[qpack.Field] {
-    let mut out: List[qpack.Field] = list.with_capacity(3)
+fn list_f3(take a: Field, take b: Field, take c: Field) -> List[Field] {
+    let mut out: List[Field] = list.with_capacity(3)
     list.push(mut out, take a)
     list.push(mut out, take b)
     list.push(mut out, take c)
@@ -50,13 +71,13 @@ fn list_u2(a: u64, b: u64) -> List[u64] {
     take out
 }
 
-fn b_decodes(mut d: qpack.Decoder, id: u64, data: Bytes, fields: List[qpack.Field], ack: Bytes) {
-    let mut out: List[qpack.Field] = list.new()
+fn b_decodes(mut d: qpack.Decoder, id: u64, data: Bytes, fields: List[Field], ack: Bytes) {
+    let mut out = qpack.empty_fields()
     let mut feedback: Bytes = list.new()
     if let Ok(Decoded) = qpack.decode(mut d, id, data, 4096, mut out, mut feedback) {} else {
         fail("the RFC example did not decode")
     }
-    assert(out == fields)
+    assert(listed(out, 0) == fields)
     assert(feedback == ack)
 }
 
@@ -74,7 +95,7 @@ fn rfc_9204_appendix_b() -> Result[(), ()] {
     let b1 = hex(b"0000510b2f696e6465782e68746d6c")
     b_decodes(mut d, 0, b1, path, b"")
     let authority = f(b":authority", b"www.example.com")
-    let static_fields = list_f2(f(b":method", b"GET"), clone(authority))
+    let static_fields = flat(list_f2(f(b":method", b"GET"), clone(authority)))
     let mut static_encoder = result.unwrap(qpack.encoder(0, 0, 0, 0))
     let mut static_section: Bytes = list.with_capacity(17)
     let mut instructions: Bytes = list.new()
@@ -103,9 +124,11 @@ fn rfc_9204_appendix_b() -> Result[(), ()] {
     let dynamic_fields = list_f2(clone(authority), clone(sample))
     let mut encoder_stream: Bytes = list.new()
     let mut section: Bytes = list.new()
-    result.unwrap(qpack.encode(mut encoder, 4, dynamic_fields, mut encoder_stream, mut section))
+    result
+        .unwrap(qpack.encode(mut encoder, 4, flat(dynamic_fields), mut encoder_stream, mut section))
     list.clear(mut section)
-    result.unwrap(qpack.encode(mut encoder, 8, dynamic_fields, mut encoder_stream, mut section))
+    result
+        .unwrap(qpack.encode(mut encoder, 8, flat(dynamic_fields), mut encoder_stream, mut section))
     let peer_feedback = b"\x84\x48"
     assert(
         result.unwrap(result.unwrap(
@@ -133,7 +156,7 @@ fn rfc_9204_appendix_b() -> Result[(), ()] {
     assert(feedback == b"\x01")
     let b4 = b"\x05\x00\x80\xc1\x81"
     assert(qpack.example_b4(220) == b4)
-    let mut out: List[qpack.Field] = list.new()
+    let mut out = qpack.empty_fields()
     list.clear(mut feedback)
     if let Ok(Waiting) = qpack.decode(mut d, 8, b4, 4096, mut out, mut feedback) {} else {
         fail("the field section that references the delayed duplicate must wait")
@@ -165,7 +188,7 @@ fn decoder_stays_within_advertised_bounds() -> Result[(), ()] {
         let mut pending: Bytes = list.new()
         http_wire.field_coding.write_prefixed(65 % (2 * (cap / 32)) + 1, 8, 0, mut pending)
         list.append(mut pending, b"\x00\x80")
-        let mut out: List[qpack.Field] = list.new()
+        let mut out = qpack.empty_fields()
         let mut ack: Bytes = list.new()
         for id in [0u64, 4u64, 0u64] {
             if let Ok(Waiting) = qpack.decode(mut d, id, pending, 80, mut out, mut ack) {} else {
@@ -220,7 +243,7 @@ fn seeded_peer_never_exceeds_qpack_bounds() -> Result[(), ()] {
             let mut rng = 0x9e3779b97f4a7c15u64 ^ (seed * 0x100000001b3u64) ^ cap
             let mut d = result.unwrap(qpack.decoder(cap, blocked_cap))
             let mut active_cap = 0u64
-            let mut fields: List[qpack.Field] = list.new()
+            let mut fields = qpack.empty_fields()
             let mut feedback: Bytes = list.new()
             for _ in 0u64 .. 96 {
                 let action = next_word(mut rng) % 6
@@ -292,7 +315,7 @@ fn seeded_peer_never_exceeds_qpack_bounds() -> Result[(), ()] {
                     } else {
                         list.append(mut section, b"\x01\x00\x80")
                     }
-                    list.clear(mut fields)
+                    qpack.clear(mut fields)
                     list.clear(mut feedback)
                     let _ = qpack.decode(mut d, stream, section, 256, mut fields, mut feedback)
                 } else if action == 4 {
@@ -318,7 +341,7 @@ fn seeded_peer_never_exceeds_qpack_bounds() -> Result[(), ()] {
                             list.push(mut section, int.truncate(next_word(mut rng)))
                         }
                     }
-                    list.clear(mut fields)
+                    qpack.clear(mut fields)
                     list.clear(mut feedback)
                     let _ = qpack.decode(mut d, stream, section, 256, mut fields, mut feedback)
                 } else {
@@ -347,29 +370,29 @@ fn encoder_eviction_waits_for_section_feedback() -> Result[(), ()] {
     let a = list_f1(f(b"x", b"a"))
     let b = list_f1(f(b"x", b"b"))
     let c = list_f1(f(b"x", b"c"))
-    assert(result.unwrap(qpack.encode(mut enc, 0, a, mut instructions, mut section)))
+    assert(result.unwrap(qpack.encode(mut enc, 0, flat(a), mut instructions, mut section)))
     assert(instructions == b"\x3f\x25\x41x\x01a" && section == b"\x02\x80\x10")
     b_inserts(mut dec, instructions, 34, 1, 0)
     list.clear(mut instructions)
     list.clear(mut section)
-    assert(result.unwrap(qpack.encode(mut enc, 4, b, mut instructions, mut section)))
+    assert(result.unwrap(qpack.encode(mut enc, 4, flat(b), mut instructions, mut section)))
     assert(instructions == b"\x80\x01b" && section == b"\x03\x80\x10")
     b_inserts(mut dec, instructions, 68, 2, 0)
     assert(result.unwrap(qpack.receive_decoder(mut enc, b"\x02")) == 1)
     list.clear(mut instructions)
     list.clear(mut section)
-    assert(!result.unwrap(qpack.encode(mut enc, 8, c, mut instructions, mut section)))
+    assert(!result.unwrap(qpack.encode(mut enc, 8, flat(c), mut instructions, mut section)))
     assert(instructions == b"" && section == b"\x00\x00\x21x\x01c")
     b_decodes(mut dec, 8, section, c, b"")
     // Stream 0 was cancelled. Stream 4 still references B at absolute index 1.
     assert(result.unwrap(qpack.receive_decoder(mut enc, b"\x40")) == 1)
     list.clear(mut section)
-    assert(result.unwrap(qpack.encode(mut enc, 8, c, mut instructions, mut section)))
+    assert(result.unwrap(qpack.encode(mut enc, 8, flat(c), mut instructions, mut section)))
     assert(instructions == b"\x80\x01c" && section == b"\x04\x80\x10")
     b_inserts(mut dec, instructions, 68, 3, 0)
     b_decodes(mut dec, 8, section, c, b"\x88")
     b_decodes(mut dec, 4, b"\x03\x80\x10", b, b"\x84")
-    let mut fields: List[qpack.Field] = list.new()
+    let mut fields = qpack.empty_fields()
     let mut feedback: Bytes = list.new()
     if let Error(
         Decompression,
@@ -387,18 +410,18 @@ fn encoder_enforces_the_peers_blocked_stream_limit() -> Result[(), ()] {
     let fields = list_f1(f(b"x", b"y"))
     let mut instructions: Bytes = list.new()
     let mut section: Bytes = list.new()
-    assert(result.unwrap(qpack.encode(mut enc, 0, fields, mut instructions, mut section)))
+    assert(result.unwrap(qpack.encode(mut enc, 0, flat(fields), mut instructions, mut section)))
     assert(instructions == b"\x3f\x21\x41x\x01y" && section == b"\x02\x80\x10")
     list.clear(mut instructions)
     list.clear(mut section)
-    assert(result.unwrap(qpack.encode(mut enc, 0, fields, mut instructions, mut section)))
+    assert(result.unwrap(qpack.encode(mut enc, 0, flat(fields), mut instructions, mut section)))
     assert(section == b"\x02\x00\x80")
     list.clear(mut section)
-    assert(!result.unwrap(qpack.encode(mut enc, 4, fields, mut instructions, mut section)))
+    assert(!result.unwrap(qpack.encode(mut enc, 4, flat(fields), mut instructions, mut section)))
     assert(instructions == b"" && section == b"\x00\x00\x21x\x01y")
     assert(result.unwrap(qpack.receive_decoder(mut enc, b"\x01")) == 1)
     list.clear(mut section)
-    assert(result.unwrap(qpack.encode(mut enc, 4, fields, mut instructions, mut section)))
+    assert(result.unwrap(qpack.encode(mut enc, 4, flat(fields), mut instructions, mut section)))
     assert(instructions == b"" && section == b"\x02\x00\x80")
     Ok(())
 }
@@ -621,7 +644,7 @@ fn static_lookup_matches_linear_scan() -> Result[(), ()] {
 }
 
 fn accepted(name: Bytes, value: Bytes) -> bool {
-    match message.trailers(list_f1(f(name, value))) {
+    match message.trailers(flat(list_f1(f(name, value)))) {
         Ok(()) => true,
         Error(_) => false,
     }
@@ -748,7 +771,7 @@ fn an_indexed_field_is_judged_like_a_literal_one() -> Result[(), String] {
                         0x80u8
                     },
                 )
-                let mut fields: List[qpack.Field] = list.new()
+                let mut fields = qpack.empty_fields()
                 let mut valid = 0u64
                 let mut feedback: Bytes = list.new()
                 let decoded = qpack.decode_marked(
@@ -763,8 +786,7 @@ fn an_indexed_field_is_judged_like_a_literal_one() -> Result[(), String] {
                 if let Ok(Decoded) = decoded {} else {
                     return Error("a section of three indexed fields was not decoded")
                 }
-                assert(list.len(fields) == 3)
-                assert(fields[2] == f(name, value))
+                assert(listed(fields, 2) == list_f1(f(name, value)))
                 let taken = match message.take_marked_response(take fields, valid) {
                     Ok(_) => true,
                     Error(_) => false,
@@ -797,7 +819,7 @@ fn encoder_refers_to_whatever_its_table_still_holds() -> Result[(), String] {
         let mut rng = 0x9e3779b97f4a7c15u64 ^ cap
         let mut e = result.unwrap(qpack.encoder(cap, cap, 1, 1))
         let mut d = result.unwrap(qpack.decoder(cap, 1))
-        let mut held: List[qpack.Field] = list.new()
+        let mut held: List[Field] = list.new()
         let mut used = 0u64
         for round in 0u64 .. 1500 {
             // Neighbouring rounds draw from neighbouring names, so entries repeat and age.
@@ -817,7 +839,7 @@ fn encoder_refers_to_whatever_its_table_still_holds() -> Result[(), String] {
                 .unwrap(qpack.encode(
                 mut e,
                 id,
-                list_f1(clone(field)),
+                flat(list_f1(clone(field))),
                 mut instructions,
                 mut section,
             ))
@@ -850,13 +872,13 @@ fn encoder_refers_to_whatever_its_table_still_holds() -> Result[(), String] {
                         == list.len(instructions),
                 )
             }
-            let mut fields: List[qpack.Field] = list.new()
+            let mut fields = qpack.empty_fields()
             let mut feedback: Bytes = list.new()
             let decoded = qpack.decode(mut d, id, section, 4096, mut fields, mut feedback)
             if let Ok(Decoded) = decoded {} else {
                 return Error("capacity \(cap), round \(round): the section was not decoded")
             }
-            assert(fields == list_f1(take field))
+            assert(listed(fields, 0) == list_f1(take field))
             assert(result.unwrap(qpack.receive_decoder(mut e, feedback)) == list.len(feedback))
         }
     }

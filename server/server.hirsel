@@ -548,6 +548,8 @@ fn dispatch[S](
         }
         if ended {
             forget(mut sessions, at)
+        } else {
+            h3.recycle(mut sessions.live[at].h, mut out)
         }
     }
 }

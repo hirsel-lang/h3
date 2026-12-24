@@ -39,7 +39,7 @@ pub type Event =
     | Informational(quic.StreamId, message.Response)
     | Responded(quic.StreamId, message.Response)
     | Body(quic.StreamId, u64)
-    | Trailers(quic.StreamId, List[qpack.Field])
+    | Trailers(quic.StreamId, qpack.Fields)
     | Finished(quic.StreamId)
     | Cancelled(quic.StreamId, u64)
     | Goaway(u64)
@@ -104,6 +104,7 @@ pub opaque type Connection {
     feedback: Bytes,
     exchanges: List[Exchange],
     prefixes: List[Prefix],
+    spare: Option[qpack.Fields],
     queued: u64,
     shared_limit: u64,
     next_peer_request: u64,
@@ -262,6 +263,7 @@ pub fn start(
         feedback: list.new(),
         exchanges: list.new(),
         prefixes: list.new(),
+        spare: None,
         queued: 0,
         shared_limit: shared_limit(quic.send_room(e, handle)),
         next_peer_request: 0,
@@ -438,21 +440,21 @@ pub fn set_default_priority(
     Ok(())
 }
 
-fn request_priority(fields: List[qpack.Field]) -> http_wire.priority.Priority {
+fn request_priority(fields: qpack.Fields) -> http_wire.priority.Priority {
     let mut first: Option[u64] = None
     let mut combined: Bytes = list.new()
-    for i in 0u64 .. list.len(fields) {
-        let f = fields[i]
-        if f.name != string.as_bytes("priority") {
+    for i in 0u64 .. qpack.count(fields) {
+        if qpack.name(fields, i) != string.as_bytes("priority") {
             continue
         }
+        let value = qpack.value(fields, i)
         if let Some(n) = first {
             if list.len(combined) == 0 {
-                list.append(mut combined, fields[n].value)
+                list.append(mut combined, qpack.value(fields, n))
             }
             list.push(mut combined, b',')
-            list.append(mut combined, f.value)
-        } else if list.len(f.value) != 0 {
+            list.append(mut combined, value)
+        } else if list.len(value) != 0 {
             first = Some(i)
         }
     }
@@ -460,7 +462,7 @@ fn request_priority(fields: List[qpack.Field]) -> http_wire.priority.Priority {
         return http_wire.priority.parse(combined)
     }
     if let Some(n) = first {
-        return http_wire.priority.parse(fields[n].value)
+        return http_wire.priority.parse(qpack.value(fields, n))
     }
     http_wire.priority.default()
 }
@@ -481,54 +483,39 @@ fn on_settings(mut h: Connection, settings: wire.Settings) -> Result[(), u64] no
     Ok(())
 }
 
-fn checked_fields(fields: List[qpack.Field], mut left: u64) -> bool noalloc {
-    for f in fields {
-        let n = list.len(f.name) + list.len(f.value) + qpack.FIELD_OVERHEAD
-        if n > left {
-            return false
-        }
-        left -= n
-    }
-    true
-}
-
-/// What checked_fields charges for a `:status` field.
+/// What qpack.size counts for a `:status` field.
 const STATUS_SIZE: u64 = 7 + 3 + qpack.FIELD_OVERHEAD
 
-/// status is the static table's index of a `:status` that head leaves out.
+/// Sends a `:status` if given, then fields.
 fn send_fields(
     mut h: Connection,
     mut e: quic.Endpoint,
     id: quic.StreamId,
-    status: Option[u64],
-    head: List[qpack.Field],
-    fields: List[qpack.Field],
+    status: Option[u16],
+    fields: qpack.Fields,
     fin: bool,
 ) -> Result[(), Error] {
-    let mut room = h.peer_fields
+    let mut size = qpack.size(fields)
     if status != None {
-        if room < STATUS_SIZE {
-            return Error(Capacity)
-        }
-        room -= STATUS_SIZE
+        size += STATUS_SIZE
     }
-    if !checked_fields(head, mut room) || !checked_fields(fields, mut room) {
+    if size > h.peer_fields {
         return Error(Capacity)
     }
     // The peer needs every encoder instruction in order, so there must be room for them before
     // the encoder changes.
     let free = u32_size(h.limits.queued_prefix_bytes) - h.queued
-    if qpack.instruction_bytes(h.encode, h.peer_fields - room) > free {
+    if qpack.instruction_bytes(h.encode, size) > free {
         return Error(Capacity)
     }
     let quic.StreamId(n) = id
     let mut instructions: Bytes = list.new()
-    // An encoded field takes no more than checked_fields charged for it.
-    let mut frame: Bytes = list.with_capacity(64 + h.peer_fields - room)
+    // An encoded field takes no more than its part of size.
+    let mut frame: Bytes = list.with_capacity(64 + size)
     let (
         start,
         dynamic,
-    ) = qpack.encode_headed(mut h.encode, n, status, head, fields, mut instructions, mut frame)
+    ) = qpack.encode_headed(mut h.encode, n, status, fields, mut instructions, mut frame)
         ?=> |_| Capacity
     let end = list.len(frame)
     wire.write_head(wire.FRAME_HEADERS, end - start, mut frame)
@@ -556,7 +543,7 @@ fn send_fields(
 pub fn request(
     mut h: Connection,
     mut e: quic.Endpoint,
-    fields: List[qpack.Field],
+    fields: qpack.Fields,
     fin: bool,
 ) -> Result[quic.StreamId, Error] {
     if !h.client || h.peer_goaway != None || h.local_goaway != None {
@@ -567,14 +554,14 @@ pub fn request(
         return Error(State)
     }
     let id = quic.open(mut e, h.handle, true) ?=> |err| Transport(err)
-    if let Error(error) = send_fields(mut h, mut e, id, None, list.new(), fields, fin) {
+    if let Error(error) = send_fields(mut h, mut e, id, None, fields, fin) {
         stream.refuse(mut e, h.handle, id, wire.H3_INTERNAL_ERROR)
         return Error(error)
     }
     start_exchange(mut h, id)
     let k = list.len(h.exchanges) - 1
-    h.exchanges[k].head_request = fields[head.method].value == string.as_bytes("HEAD")
-    h.exchanges[k].connect_request = fields[head.method].value == string.as_bytes("CONNECT")
+    h.exchanges[k].head_request = qpack.value(fields, head.method) == string.as_bytes("HEAD")
+    h.exchanges[k].connect_request = qpack.value(fields, head.method) == string.as_bytes("CONNECT")
     h.exchanges[k].sent_final = true
     h.exchanges[k].sent_fin = fin
     Ok(id)
@@ -587,7 +574,7 @@ pub fn respond(
     mut e: quic.Endpoint,
     id: quic.StreamId,
     status: u16,
-    fields: List[qpack.Field],
+    fields: qpack.Fields,
     fin: bool,
 ) -> Result[(), Error] {
     let Some(k) = find(h, id) else {
@@ -604,12 +591,7 @@ pub fn respond(
     }
     // Like trailers, the caller's fields hold no pseudo-header field: :status is the only one.
     message.trailers(fields) ?=> |_| Message
-    let known = qpack.status_index(status)
-    let mut head: List[qpack.Field] = list.new()
-    if known == None {
-        message.push_status(status, mut head)
-    }
-    send_fields(mut h, mut e, id, known, head, fields, fin)?
+    send_fields(mut h, mut e, id, Some(status), fields, fin)?
     h.exchanges[k].sent_final = status >= 200
     h.exchanges[k].sent_fin = fin
     Ok(())
@@ -716,7 +698,7 @@ pub fn send_trailers(
     mut h: Connection,
     mut e: quic.Endpoint,
     id: quic.StreamId,
-    fields: List[qpack.Field],
+    fields: qpack.Fields,
 ) -> Result[(), Error] {
     let Some(k) = find(h, id) else {
         return Error(State)
@@ -728,7 +710,7 @@ pub fn send_trailers(
         return Error(State)
     }
     message.trailers(fields) ?=> |_| Message
-    send_fields(mut h, mut e, id, None, list.new(), fields, true)?
+    send_fields(mut h, mut e, id, None, fields, true)?
     h.exchanges[k].sent_fin = true
     Ok(())
 }
@@ -758,6 +740,32 @@ pub fn release(mut h: Connection, mut e: quic.Endpoint, id: quic.StreamId) -> Re
     Ok(())
 }
 
+/// How much of a delivered field list a connection keeps for its next message.
+const SPARE_BYTES: u64 = 1024
+
+fn keep_fields(mut h: Connection, take fields: qpack.Fields) noalloc {
+    if qpack.held(fields) <= SPARE_BYTES {
+        let mut spare = take fields
+        qpack.clear(mut spare)
+        h.spare = Some(take spare)
+    }
+}
+
+/// Empties a list of events the caller is done with. Their storage serves the next message.
+pub fn recycle(mut h: Connection, mut events: List[Event]) noalloc {
+    while let Some(take event) = list.pop(mut events) {
+        match take event {
+            Requested(_, take r, _) => keep_fields(mut h, message.into_fields(take r)),
+            Informational(_, take r) | Responded(_, take r) => {
+                let message.Response(fields: take fields, ..) = take r
+                keep_fields(mut h, take fields)
+            },
+            Trailers(_, take fields) => keep_fields(mut h, take fields),
+            _ => (),
+        }
+    }
+}
+
 /// Returns whether more of the message can follow now.
 fn consume_headers(
     mut h: Connection,
@@ -768,7 +776,10 @@ fn consume_headers(
 ) -> Result[bool, stream.Fault] {
     let id = h.exchanges[k].id
     let quic.StreamId(n) = id
-    let mut fields: List[qpack.Field] = list.new()
+    let mut fields = match replace(mut h.spare, None) {
+        Some(take spare) => spare,
+        None => qpack.empty_fields(),
+    }
     let mut valid = 0u64
     let decoded = qpack.decode_marked(
         mut h.decode,
@@ -781,6 +792,7 @@ fn consume_headers(
     )
     match decoded {
         Ok(Waiting) => {
+            keep_fields(mut h, take fields)
             h.exchanges[k].waiting = Some(take section)
             return Ok(false)
         },
@@ -816,17 +828,18 @@ fn consume_headers(
                     }
                 }
                 let req = message.take_marked_request(take fields, valid) ?=> |_| malformed
-                if req.protocol != None && !h.limits.enable_connect_protocol {
+                if message.protocol(req) != None && !h.limits.enable_connect_protocol {
                     return Error(malformed)
                 }
-                h.exchanges[k].remaining = message.content_length(req.fields) ?=> |_| malformed
+                h.exchanges[k]
+                    .remaining = message.content_length(message.fields(req)) ?=> |_| malformed
                 let end = stream.at_end(h.exchanges[k].reader)
                 if end && option.unwrap_or(h.exchanges[k].remaining, 0) != 0 {
                     return Error(malformed)
                 }
                 let p = match h.exchanges[k].priority {
                     Some(p) => p,
-                    None => request_priority(req.fields),
+                    None => request_priority(message.fields(req)),
                 }
                 quic.hold_bidi_credit(mut e, h.handle, id)
                     ?=> |_| StreamFault(wire.H3_REQUEST_CANCELLED)

@@ -13,9 +13,9 @@ const SECOND: u64 = 1000000000
 
 type Exchange {
     id: quic.StreamId,
-    fields: List[h3.qpack.Field],
+    fields: h3.qpack.Fields,
     body: Bytes,
-    trailers: List[h3.qpack.Field],
+    trailers: h3.qpack.Fields,
     answering: bool
 }
 
@@ -34,13 +34,15 @@ fn say(out: Stdout, line: String) waits {
     result.unwrap(stdout.write(out, "\n"))
 }
 
-fn say_field(out: Stdout, tag: String, field: h3.qpack.Field) waits {
-    let mut line = string.from(tag)
-    string.push(mut line, " ")
-    std.hex.encode_to(mut line, field.name)
-    string.push(mut line, " ")
-    std.hex.encode_to(mut line, field.value)
-    say(out, line)
+fn say_fields(out: Stdout, tag: String, fields: h3.qpack.Fields, from: u64) waits {
+    for i in from .. h3.qpack.count(fields) {
+        let mut line = string.from(tag)
+        string.push(mut line, " ")
+        std.hex.encode_to(mut line, h3.qpack.name(fields, i))
+        string.push(mut line, " ")
+        std.hex.encode_to(mut line, h3.qpack.value(fields, i))
+        say(out, line)
+    }
 }
 
 fn argument(a: Args, i: u64) -> String {
@@ -130,14 +132,14 @@ fn find(exchanges: List[Exchange], id: quic.StreamId) -> Option[u64] {
     None
 }
 
-fn track(mut s: Side, id: quic.StreamId, fields: List[h3.qpack.Field]) {
+fn track(mut s: Side, id: quic.StreamId, take fields: h3.qpack.Fields) {
     list.push(
         mut s.exchanges,
         Exchange(
             id,
-            fields: clone(fields),
+            fields: take fields,
             body: list.new(),
-            trailers: list.new(),
+            trailers: h3.qpack.empty_fields(),
             answering: false,
         ),
     )
@@ -158,9 +160,7 @@ fn report(mut s: Side, i: u64, out: Stdout) waits {
     }
     std.hex.encode_to(mut line, raw)
     say(out, line)
-    for field in x.trailers {
-        say_field(out, "trailer", field)
-    }
+    say_fields(out, "trailer", x.trailers, 0)
     say(out, "finished")
 }
 
@@ -173,28 +173,49 @@ fn echo(mut s: Side, mut h: h3.Connection, id: quic.StreamId) {
     result.unwrap(h3.send_data(mut h, mut s.q, id, payload(x.body), false))
 }
 
+fn refused(request: h3.message.Request) -> bool {
+    let Some(path) = h3.message.path(request) else {
+        return false
+    }
+    path == b"/refused"
+}
+
+/// The request's fields after its pseudo-header fields.
+fn regular(request: h3.message.Request) -> h3.qpack.Fields {
+    let all = h3.message.fields(request)
+    let mut out = h3.qpack.empty_fields()
+    for i in h3.message.first_regular(request) .. h3.qpack.count(all) {
+        h3.qpack.push(
+            mut out,
+            h3.qpack.name(all, i),
+            h3.qpack.value(all, i),
+            h3.qpack.sensitive(all, i),
+        )
+    }
+    take out
+}
+
 fn handle(mut s: Side, mut h: h3.Connection, take first: List[h3.Event], out: Stdout) waits {
     let mut batch = take first
     while list.len(batch) > 0 {
         let mut more: List[h3.Event] = list.new()
         for event in batch {
             match event {
-                Requested(id, request, _) if request.path == Some(b"/refused") => {
-                    result.unwrap(h3.respond(mut h, mut s.q, id, 413, list.new(), true))
+                Requested(id, request, _) if refused(request) => {
+                    result
+                        .unwrap(h3.respond(mut h, mut s.q, id, 413, h3.qpack.empty_fields(), true))
                     result.unwrap(h3.release(mut h, mut s.q, id))
                 },
                 Requested(id, request, end) => {
-                    track(mut s, id, request.fields)
+                    track(mut s, id, regular(request))
                     if end {
                         echo(mut s, mut h, id)
                     }
                 },
                 Responded(id, head) => {
-                    track(mut s, id, list.new())
+                    track(mut s, id, h3.qpack.empty_fields())
                     say(out, "head \(head.status)")
-                    for field in head.fields {
-                        say_field(out, "field", field)
-                    }
+                    say_fields(out, "field", head.fields, 1)
                 },
                 Body(id, _) => {
                     list.clear(mut s.buf)
@@ -281,13 +302,9 @@ fn turn(mut s: Side, mut live: Option[h3.Connection], clock: Clock, out: Stdout)
     }
 }
 
-fn field(name: Bytes, value: Bytes) -> h3.qpack.Field {
-    h3.qpack.Field(name: clone(name), value: clone(value))
-}
-
-fn parse(text: String) -> h3.qpack.Field {
+fn parse(mut out: h3.qpack.Fields, text: String) {
     let (name, value) = option.unwrap(string.split_once(text, "="))
-    field(string.as_bytes(name), string.as_bytes(value))
+    h3.qpack.push(mut out, string.as_bytes(name), string.as_bytes(value), false)
 }
 
 pub fn main(
@@ -354,19 +371,19 @@ pub fn main(
     ))
     let rounds: u64 = result.unwrap(int.parse(argument(a, 3)))
     let body = pattern(result.unwrap(int.parse(argument(a, 4))))
-    let mut fields: List[h3.qpack.Field] = list.new()
-    list.push(mut fields, field(b":method", b"POST"))
-    list.push(mut fields, field(b":scheme", b"https"))
-    list.push(mut fields, field(b":authority", b"localhost"))
-    list.push(mut fields, field(b":path", b"/echo"))
-    let mut trailers: List[h3.qpack.Field] = list.new()
+    let mut fields: h3.qpack.Fields = h3.qpack.empty_fields()
+    h3.qpack.push(mut fields, b":method", b"POST", false)
+    h3.qpack.push(mut fields, b":scheme", b"https", false)
+    h3.qpack.push(mut fields, b":authority", b"localhost", false)
+    h3.qpack.push(mut fields, b":path", b"/echo", false)
+    let mut trailers: h3.qpack.Fields = h3.qpack.empty_fields()
     let mut i = 5u64
     while let Some(v) = args.get(a, i) {
         let text = string.from(v)
         if string.starts_with(text, "+") {
-            list.push(mut trailers, parse(string.slice(text, 1, string.byte_len(text))))
+            parse(mut trailers, string.slice(text, 1, string.byte_len(text)))
         } else {
-            list.push(mut fields, parse(text))
+            parse(mut fields, text)
         }
         i += 1
     }

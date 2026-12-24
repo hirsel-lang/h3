@@ -32,6 +32,13 @@ Call `h3.start` on a QUIC connection negotiated with ALPN `h3`. Feed that
 connection's QUIC events to `h3.receive`, or one at a time to `h3.receive_event`.
 The server receives a decoded request in `Requested(id, request, end)`. When `end` is
 true the request ended with its headers, and no `Finished` follows.
+Read a request with `h3.message.method`, `h3.message.path`, `h3.message.authority` and
+`h3.message.fields`. They are views into the request, so nothing is copied.
+A field list is an `h3.qpack.Fields`. Make one with `h3.qpack.fields(bytes, count)`, add to it
+with `h3.qpack.push` and empty it with `h3.qpack.clear`. A response field list that is
+cleared and filled again allocates nothing once it is large enough.
+Hand a batch of events back with `h3.recycle` after you have read it, and the next request on
+that connection reuses its field storage. `h3_server` does this for you.
 The client receives informational and final response fields separately.
 Read a body as it arrives with `h3.read_data`; one call takes all the DATA that has
 arrived and fits. Use `h3.respond` for response headers,

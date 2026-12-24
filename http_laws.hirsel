@@ -180,8 +180,8 @@ fn raw_control(mut side: Side) -> quic.StreamId {
     id
 }
 
-fn get() -> List[qpack.Field] {
-    let mut out: List[qpack.Field] = list.with_capacity(4)
+fn get() -> List[Field] {
+    let mut out: List[Field] = list.with_capacity(4)
     list.push(mut out, f(b":method", b"GET"))
     list.push(mut out, f(b":scheme", b"https"))
     list.push(mut out, f(b":authority", b"example.test"))
@@ -189,8 +189,8 @@ fn get() -> List[qpack.Field] {
     take out
 }
 
-fn connect_fields(protocol: Bytes, path: Bytes) -> List[qpack.Field] {
-    let mut out: List[qpack.Field] = list.with_capacity(5)
+fn connect_fields(protocol: Bytes, path: Bytes) -> List[Field] {
+    let mut out: List[Field] = list.with_capacity(5)
     list.push(mut out, f(b":method", b"CONNECT"))
     list.push(mut out, f(b":protocol", protocol))
     list.push(mut out, f(b":scheme", b"https"))
@@ -199,9 +199,36 @@ fn connect_fields(protocol: Bytes, path: Bytes) -> List[qpack.Field] {
     take out
 }
 
-fn client_request(mut side: Side, fields: List[qpack.Field], fin: bool) -> quic.StreamId {
+type Asked: key {
+    method: Bytes,
+    scheme: Option[Bytes],
+    authority: Option[Bytes],
+    path: Option[Bytes],
+    protocol: Option[Bytes],
+    fields: List[Field]
+}
+
+fn copied(v: Option[View[Bytes]]) -> Option[Bytes] {
+    match v {
+        Some(b) => Some(clone(b)),
+        None => None,
+    }
+}
+
+fn asked(r: message.Request) -> Asked {
+    Asked(
+        method: clone(message.method(r)),
+        scheme: copied(message.scheme(r)),
+        authority: copied(message.authority(r)),
+        path: copied(message.path(r)),
+        protocol: copied(message.protocol(r)),
+        fields: listed(message.fields(r), message.first_regular(r)),
+    )
+}
+
+fn client_request(mut side: Side, fields: List[Field], fin: bool) -> quic.StreamId {
     if let Some(mut conn) = side.h {
-        return result.unwrap(h3.request(mut conn, mut side.q, fields, fin))
+        return result.unwrap(h3.request(mut conn, mut side.q, flat(fields), fin))
     }
     fail("missing client")
 }
@@ -228,9 +255,9 @@ fn received_reset(p: Side, id: quic.StreamId, expected: u64) -> bool {
     false
 }
 
-fn answer(mut side: Side, id: quic.StreamId, status: u16, fields: List[qpack.Field], fin: bool) {
+fn answer(mut side: Side, id: quic.StreamId, status: u16, fields: List[Field], fin: bool) {
     if let Some(mut conn) = side.h {
-        result.unwrap(h3.respond(mut conn, mut side.q, id, status, fields, fin))
+        result.unwrap(h3.respond(mut conn, mut side.q, id, status, flat(fields), fin))
     } else {
         fail("missing server")
     }
@@ -321,7 +348,7 @@ fn request_authority_is_validated_before_dispatch() -> Result[(), ()] {
             // Pinned h3spec illegalHeader0: static GET, https and /, no authority or Host.
             wire.frame(wire.FRAME_HEADERS, b"\x00\x00\xd1\xd7\xc1")
         } else {
-            stream.headers(fields)
+            stream.headers(flat(fields))
         }
         raw_send(mut client, id, encoded, true)
         settle(mut client, mut server, now)
@@ -329,14 +356,14 @@ fn request_authority_is_validated_before_dispatch() -> Result[(), ()] {
         if valid {
             assert(list.len(server.events) == 1)
             if let Requested(stream, req, true) = server.events[0] {
-                assert(stream == id && req.authority == authority)
-                if let Some(s) = req.scheme {
+                assert(stream == id && asked(req).authority == authority)
+                if let Some(s) = asked(req).scheme {
                     assert(s == scheme)
                 } else {
                     fail("missing request scheme")
                 }
                 if let Some(h) = host {
-                    assert(req.fields == list_f1(f(b"host", h)))
+                    assert(asked(req).fields == list_f1(f(b"host", h)))
                 }
             } else {
                 fail("valid authority must reach the handler")
@@ -365,7 +392,7 @@ fn request_authority_is_validated_before_dispatch() -> Result[(), ()] {
 @test
 fn requests_an_http1_hop_would_read_differently_are_refused() -> Result[(), String] {
     let cases: List[
-        (Bytes, Bytes, Bytes, List[qpack.Field], Bytes, bool),
+        (Bytes, Bytes, Bytes, List[Field], Bytes, bool),
     ] = [
         (b"GET", b"https", b"/a?b=c", list.new(), b"", true),
         (b"M-SEARCH", b"https", b"/", list.new(), b"", true),
@@ -415,7 +442,7 @@ fn requests_an_http1_hop_would_read_differently_are_refused() -> Result[(), Stri
         for x in extra {
             list.push(mut fields, clone(x))
         }
-        let mut wire_bytes = stream.headers(fields)
+        let mut wire_bytes = stream.headers(flat(fields))
         if !list.is_empty(body) {
             list.append(mut wire_bytes, wire.frame(wire.FRAME_DATA, body))
         }
@@ -545,7 +572,7 @@ fn malformed_response_resets_request_stream() -> Result[(), ()] {
             list.push(mut fields, f(b"x", b"1"))
             list.push(mut fields, f(b":status", b"200"))
         }
-        let raw = stream.headers(fields)
+        let raw = stream.headers(flat(fields))
         raw_send(mut server, id, raw, false)
         settle(mut client, mut server, 2000000)
         assert(received_reset(server, id, 0x10e))
@@ -572,7 +599,7 @@ fn early_hints_shared_body_and_goaway() -> Result[(), ()] {
     settle(mut client, mut server, 1000000)
     assert(list.len(server.events) == 1)
     if let Requested(s, req, true) = server.events[0] {
-        assert(s == id && req.method == b"GET" && req.path == Some(b"/"))
+        assert(s == id && asked(req).method == b"GET" && asked(req).path == Some(b"/"))
     } else {
         fail("missing request")
     }
@@ -587,7 +614,14 @@ fn early_hints_shared_body_and_goaway() -> Result[(), ()] {
         (b"x", b"a\r\nb: c"),
     ] {
         if let Some(mut conn) = server.h {
-            match h3.respond(mut conn, mut server.q, id, 200, list_f1(f(name, value)), false) {
+            match h3.respond(
+                mut conn,
+                mut server.q,
+                id,
+                200,
+                flat(list_f1(f(name, value))),
+                false,
+            ) {
                 Error(Message) => (),
                 _ => fail("a field no response may carry must not be sent"),
             }
@@ -599,7 +633,8 @@ fn early_hints_shared_body_and_goaway() -> Result[(), ()] {
     assert(list.len(client.events) == 2)
     if let (Informational(_, hint), Responded(_, final)) = (client.events[0], client.events[1]) {
         assert(
-            hint.status == 103 && hint.fields == list_f1(f(b"link", b"</style.css>; rel=preload")),
+            hint.status == 103
+                && listed(hint.fields, 1) == list_f1(f(b"link", b"</style.css>; rel=preload")),
         )
         assert(final.status == 200)
     } else {
@@ -661,10 +696,10 @@ fn priority_order(early: bool) -> List[quic.StreamId] {
     }
     let mut fields = get()
     list.push(mut fields, f(b"priority", b"u=2"))
-    raw_send(mut client, a, stream.headers(fields), true)
+    raw_send(mut client, a, stream.headers(flat(fields)), true)
     let _ = list.pop(mut fields)
     list.push(mut fields, f(b"priority", b"u=7"))
-    raw_send(mut client, b, stream.headers(fields), true)
+    raw_send(mut client, b, stream.headers(flat(fields)), true)
     settle(mut client, mut server, 2000000)
     if !early {
         raw_send(mut client, control, update, false)
@@ -853,7 +888,7 @@ fn extended_connect_refuses_websocket_and_accepts_webtransport() -> Result[(), (
     settle(mut client, mut server, 1000000)
     let ws = connect_fields(b"websocket", b"/ws")
     if let Some(mut conn) = client.h {
-        if let Error(Message) = h3.request(mut conn, mut client.q, clone(ws), false) {} else {
+        if let Error(Message) = h3.request(mut conn, mut client.q, flat(ws), false) {} else {
             fail("client must refuse :protocol=websocket")
         }
     } else {
@@ -862,7 +897,7 @@ fn extended_connect_refuses_websocket_and_accepts_webtransport() -> Result[(), (
     // A raw peer sending :protocol=websocket is reset with H3_MESSAGE_ERROR.
     let c = option.unwrap(client.handle)
     let raw_ws = result.unwrap(quic.open(mut client.q, c, true))
-    raw_send(mut client, raw_ws, stream.headers(ws), false)
+    raw_send(mut client, raw_ws, stream.headers(flat(ws)), false)
     settle(mut client, mut server, 2000000)
     assert(received_reset(client, raw_ws, 0x10e))
     assert(list.len(server.events) == 1)
@@ -878,7 +913,11 @@ fn extended_connect_refuses_websocket_and_accepts_webtransport() -> Result[(), (
     settle(mut client, mut server, 3000000)
     assert(list.len(server.events) == 1)
     if let Requested(s, req, false) = server.events[0] {
-        assert(s == wt_id && req.method == b"CONNECT" && req.protocol == Some(b"webtransport"))
+        assert(
+            s == wt_id
+                && asked(req).method == b"CONNECT"
+                && asked(req).protocol == Some(b"webtransport"),
+        )
     } else {
         fail("expected Requested for :protocol=webtransport")
     }
@@ -1008,10 +1047,10 @@ fn said(side: Side) -> List[String] {
 /// what arrives, one packet a part, whether the last part ends the stream, and what is reported.
 @test
 fn a_request_ends_with_its_headers_or_later() -> Result[(), ()] {
-    let whole = stream.headers(get())
+    let whole = stream.headers(flat(get()))
     let mut sized = get()
     list.push(mut sized, f(b"content-length", b"3"))
-    let promised = stream.headers(sized)
+    let promised = stream.headers(flat(sized))
     let n = list.len(whole)
     let cases: List[
         (List[Bytes], bool, List[String]),
@@ -1389,7 +1428,9 @@ fn a_full_reply_queue_refuses_one_reply_and_keeps_the_connection() -> Result[(),
     answer(mut server, first, 200, list_f1(f(b"x-padding", long)), true)
     if let Some(mut conn) = server.h {
         let fields = list_f1(f(b"x-table", short))
-        let Error(Capacity) = h3.respond(mut conn, mut server.q, second, 200, fields, true) else {
+        let Error(
+            Capacity,
+        ) = h3.respond(mut conn, mut server.q, second, 200, flat(fields), true) else {
             fail("the second reply had room")
         }
     }
@@ -1413,8 +1454,8 @@ fn goaway_cutoff_admits_below_and_refuses_at_or_above() -> Result[(), ()] {
     let c = option.unwrap(client.handle)
     let below = result.unwrap(quic.open(mut client.q, c, true))
     let raced = result.unwrap(quic.open(mut client.q, c, true))
-    let raced_hdr = stream.headers(get())
-    raw_send(mut client, below, stream.headers(get()), true)
+    let raced_hdr = stream.headers(flat(get()))
+    raw_send(mut client, below, stream.headers(flat(get())), true)
     // Deliver only the frame-type byte of `raced` before finish_shutdown so the server
     // opens the exchange in Head phase before the GOAWAY cutoff is chosen.
     raw_send(mut client, raced, list.slice(raced_hdr, 0, 1), false)
@@ -1439,7 +1480,7 @@ fn goaway_cutoff_admits_below_and_refuses_at_or_above() -> Result[(), ()] {
     // Finish HEADERS on `raced` (ID 4 == cutoff) and open a fresh stream (ID 8 > cutoff).
     raw_send(mut client, raced, list.slice(raced_hdr, 1, list.len(raced_hdr)), true)
     let after = result.unwrap(quic.open(mut client.q, c, true))
-    raw_send(mut client, after, stream.headers(get()), true)
+    raw_send(mut client, after, stream.headers(flat(get())), true)
     settle(mut client, mut server, 3000000)
     assert(received_reset(client, raced, 0x10b))
     assert(received_reset(client, after, 0x10b))
@@ -1505,7 +1546,7 @@ fn h3_handler_work_stays_bounded_under_reset_floods() -> Result[(), ()] {
                 if let Ok(id) = quic.open(mut client.q, c, true) {
                     let mut req = get()
                     list.push(mut req, f(b"content-length", b"2"))
-                    raw_send(mut client, id, stream.headers(req), false)
+                    raw_send(mut client, id, stream.headers(flat(req)), false)
                     list.push(mut open_client, id)
                 }
             } else if op == 2 && list.len(open_client) > 0 {
@@ -1544,7 +1585,14 @@ fn h3_handler_work_stays_bounded_under_reset_floods() -> Result[(), ()] {
                 let idx = next_word(mut rng) % list.len(live)
                 let id = list.remove(mut live, idx)
                 if let Some(mut server_conn) = server.h {
-                    let _ = h3.respond(mut server_conn, mut server.q, id, 200, list.new(), true)
+                    let _ = h3.respond(
+                        mut server_conn,
+                        mut server.q,
+                        id,
+                        200,
+                        qpack.empty_fields(),
+                        true,
+                    )
                     result.unwrap(h3.release(mut server_conn, mut server.q, id))
                 } else {
                     fail("missing server")
@@ -1605,12 +1653,17 @@ fn extended_connect_setting_controls_wire_and_admission() -> Result[(), ()] {
         }
         assert(server_connect_setting(mut client) == advertised)
         let id = result.unwrap(quic.open(mut client.q, option.unwrap(client.handle), true))
-        raw_send(mut client, id, stream.headers(connect_fields(b"webtransport", b"/wt")), false)
+        raw_send(
+            mut client,
+            id,
+            stream.headers(flat(connect_fields(b"webtransport", b"/wt"))),
+            false,
+        )
         settle(mut client, mut server, 2000000)
         assert(list.len(server.events) == 1)
         if enabled {
             if let Requested(stream, req, false) = server.events[0] {
-                assert(stream == id && req.protocol == Some(b"webtransport"))
+                assert(stream == id && asked(req).protocol == Some(b"webtransport"))
             } else {
                 fail("enabled Extended CONNECT did not reach a handler")
             }

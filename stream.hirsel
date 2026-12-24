@@ -267,7 +267,7 @@ pkg fn unread(r: Reader) -> u64 noalloc {
     r.data
 }
 
-pub fn headers(fields: List[qpack.Field]) -> Bytes {
+pub fn headers(fields: qpack.Fields) -> Bytes {
     let mut section: Bytes = list.new()
     qpack.encode_section(fields, mut section)
     wire.frame(wire.FRAME_HEADERS, section)

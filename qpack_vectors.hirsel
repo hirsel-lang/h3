@@ -11,7 +11,7 @@ pkg fn example_b4(cap: u64) -> Bytes {
     let mut out: Bytes = list.new()
     write_field_prefix(4, 4, cap, mut out)
     write_index(4, 3, mut out)
-    write_static_field(Field(name: b":path", value: b"/"), mut out)
+    write_static_field(b":path", b"/", false, mut out)
     write_index(4, 2, mut out)
     take out
 }

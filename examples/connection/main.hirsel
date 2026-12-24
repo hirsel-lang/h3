@@ -122,10 +122,6 @@ fn turn(mut s: Side, clock: Clock) -> Result[(), h3.Error] waits {
     Ok(())
 }
 
-fn field(name: Bytes, value: Bytes) -> h3.qpack.Field {
-    h3.qpack.Field(name: clone(name), value: clone(value))
-}
-
 /// Serve one HTTP/3 connection on loopback and return the status and body its client read.
 /// The server then drains the connection with both GOAWAYs.
 pub fn exchange(n: Net, clock: Clock, random: Random) -> Result[(u16, Bytes), h3.Error] waits {
@@ -167,11 +163,11 @@ pub fn exchange(n: Net, clock: Clock, random: Random) -> Result[(u16, Bytes), h3
         turn(mut server, clock)?
         if let Some(mut h) = client.h {
             if !asked {
-                let mut fields: List[h3.qpack.Field] = list.with_capacity(4)
-                list.push(mut fields, field(b":method", b"GET"))
-                list.push(mut fields, field(b":scheme", b"https"))
-                list.push(mut fields, field(b":authority", b"localhost"))
-                list.push(mut fields, field(b":path", b"/"))
+                let mut fields = h3.qpack.empty_fields()
+                h3.qpack.push(mut fields, b":method", b"GET", false)
+                h3.qpack.push(mut fields, b":scheme", b"https", false)
+                h3.qpack.push(mut fields, b":authority", b"localhost", false)
+                h3.qpack.push(mut fields, b":path", b"/", false)
                 let _ = h3.request(mut h, mut client.q, fields, true)?
                 asked = true
             }
@@ -192,7 +188,7 @@ pub fn exchange(n: Net, clock: Clock, random: Random) -> Result[(u16, Bytes), h3
         if let Some(mut h) = server.h {
             for event in server.out {
                 if let Requested(id, _, true) = event {
-                    h3.respond(mut h, mut server.q, id, 200, list.new(), false)?
+                    h3.respond(mut h, mut server.q, id, 200, h3.qpack.empty_fields(), false)?
                     let _ = h3.send_data(
                         mut h,
                         mut server.q,

@@ -1,6 +1,6 @@
 const MODULES: u64 = 168
 
-fn module_request(i: u64) -> List[qpack.Field] {
+fn module_request(i: u64) -> List[Field] {
     let mut req = get()
     req[3] = f(b":path", string.as_bytes("/modules/module-\(i).js"))
     list.push(
@@ -17,8 +17,8 @@ fn module_request(i: u64) -> List[qpack.Field] {
     take req
 }
 
-fn module_response(i: u64) -> List[qpack.Field] {
-    let mut fields: List[qpack.Field] = list.with_capacity(3)
+fn module_response(i: u64) -> List[Field] {
+    let mut fields: List[Field] = list.with_capacity(3)
     list.push(mut fields, f(b"content-type", b"text/javascript; charset=utf-8"))
     list.push(mut fields, f(b"cache-control", b"public, max-age=31536000, immutable"))
     list.push(mut fields, f(b"etag", string.as_bytes("\"module-\(i)\"")))
@@ -73,12 +73,12 @@ fn module_headers(dynamic: bool) -> (u64, u64) {
                 let i = raw / 4
                 let expected = module_request(i)
                 assert(
-                    req.method == b"GET"
-                        && req.scheme == Some(b"https")
-                        && req.authority == Some(b"example.test")
-                        && req.path == Some(clone(expected[3].value)),
+                    asked(req).method == b"GET"
+                        && asked(req).scheme == Some(b"https")
+                        && asked(req).authority == Some(b"example.test")
+                        && asked(req).path == Some(clone(expected[3].value)),
                 )
-                assert(req.fields == list.slice(expected, 4, list.len(expected)))
+                assert(asked(req).fields == list.slice(expected, 4, list.len(expected)))
                 answer(mut server, id, 200, module_response(i), true)
                 release_slot(mut server, id)
                 requested += 1
@@ -88,7 +88,9 @@ fn module_headers(dynamic: bool) -> (u64, u64) {
             if let Responded(id, resp) = ev {
                 let quic.StreamId(raw) = id
                 let i = raw / 4
-                assert(!seen[i] && resp.status == 200 && resp.fields == module_response(i))
+                assert(
+                    !seen[i] && resp.status == 200 && listed(resp.fields, 1) == module_response(i),
+                )
                 seen[i] = true
                 responded += 1
             }
@@ -163,7 +165,7 @@ fn qpack_request_waits_for_the_complete_encoder_instruction() -> Result[(), ()] 
     settle(mut client, mut server, 3000000)
     check_blocked(server, None)
     if let Requested(id, req, true) = server.events[0] {
-        assert(id == request && req.fields == list_f1(f(b"x", b"y")))
+        assert(id == request && asked(req).fields == list_f1(f(b"x", b"y")))
     } else {
         fail("expected unblocked request")
     }
@@ -213,7 +215,7 @@ fn blocked_sections_remain_observable_and_can_be_reset() -> Result[(), ()] {
     check_blocked(server, Some((request, 2)))
     assert(list.len(server.events) == 1)
     if let Requested(id, req, false) = server.events[0] {
-        assert(id == request && req.fields == list_f1(f(b"x", b"y")))
+        assert(id == request && asked(req).fields == list_f1(f(b"x", b"y")))
     } else {
         fail("expected the request before the blocked trailers")
     }

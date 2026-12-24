@@ -118,20 +118,16 @@ fn connected(mut side: Side) {
     side.h = Some(result.unwrap(h3.start(mut side.q, handle, true, h3.defaults())))
 }
 
-fn f(name: Bytes, value: Bytes) -> h3.qpack.Field {
-    h3.qpack.Field(name: clone(name), value: clone(value))
-}
-
-fn get() -> List[h3.qpack.Field] {
-    let mut out: List[h3.qpack.Field] = list.with_capacity(4)
-    list.push(mut out, f(b":method", b"GET"))
-    list.push(mut out, f(b":scheme", b"https"))
-    list.push(mut out, f(b":authority", b"example.test"))
-    list.push(mut out, f(b":path", b"/"))
+fn get(path: Bytes) -> h3.qpack.Fields {
+    let mut out = h3.qpack.empty_fields()
+    h3.qpack.push(mut out, b":method", b"GET", false)
+    h3.qpack.push(mut out, b":scheme", b"https", false)
+    h3.qpack.push(mut out, b":authority", b"example.test", false)
+    h3.qpack.push(mut out, b":path", path, false)
     take out
 }
 
-fn client_request(mut side: Side, fields: List[h3.qpack.Field], fin: bool) -> quic.StreamId {
+fn client_request(mut side: Side, fields: h3.qpack.Fields, fin: bool) -> quic.StreamId {
     if let Some(mut conn) = side.h {
         return result.unwrap(h3.request(mut conn, mut side.q, fields, fin))
     }
@@ -139,7 +135,7 @@ fn client_request(mut side: Side, fields: List[h3.qpack.Field], fin: bool) -> qu
 }
 
 fn client_get(mut side: Side) -> quic.StreamId {
-    client_request(mut side, get(), true)
+    client_request(mut side, get(b"/"), true)
 }
 
 fn raw_send(mut side: Side, id: quic.StreamId, data: Bytes, fin: bool) {
