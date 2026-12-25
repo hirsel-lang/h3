@@ -388,8 +388,8 @@ pub fn serve[X: cross, S](
         )
         let run: fn(take Launch[X, S]) -> Outcome waits = run_member
         let child = match placement {
-            None => task.spawn_unit(tasks, bytes limits.unit_bytes, take launch, run),
-            Some(c) => task.spawn_unit_on(tasks, c, bytes limits.unit_bytes, take launch, run),
+            None => task.try_spawn_unit(tasks, bytes limits.unit_bytes, take launch, run),
+            Some(c) => task.try_spawn_unit_on(tasks, c, bytes limits.unit_bytes, take launch, run),
         }
         list.push(mut units, Member(unit: child ?=> |_| NoRoom, watcher: take watcher))
         match conn.receive_until(rx, At(clock, start_by)) {
