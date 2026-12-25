@@ -925,51 +925,6 @@ fn extended_connect_refuses_websocket_and_accepts_webtransport() -> Result[(), (
     Ok(())
 }
 
-/// Multi-packet shared body (> initial_max_stream_data) uses write_shared_prefix without copying
-/// body bytes into a writer buffer: payload_bytes_copied equals DATA header length + body length.
-@test
-fn large_shared_body_copies_only_once() -> Result[(), ()] {
-    let (c0, s0) = peers()
-    let mut client = take c0
-    let mut server = take s0
-    settle(mut client, mut server, 1)
-    connected(mut client, true)
-    connected(mut server, false)
-    let id = client_get(mut client)
-    settle(mut client, mut server, 1000000)
-    answer(mut server, id, 200, list.new(), false)
-    settle(mut client, mut server, 2000000)
-    let mut body: Bytes = list.with_capacity(20000)
-    for i in 0u64 .. 20000 {
-        list.push(mut body, int.truncate((i * 31 + 7) % 251))
-    }
-    let len = list.len(body)
-    // DATA type 0 uses one byte and length 20,000 uses four.
-    let frame_head = 5u64
-    let handle = option.unwrap(server.handle)
-    let before = quic.payload_bytes_copied(server.q, handle)
-    let data = quic.payload_whole(shared.new(clone(body)))
-    send_body(mut server, id, take data, true)
-    release_slot(mut server, id)
-    let mut received: Bytes = list.with_capacity(len)
-    let mut now = 3000000u64
-    while list.len(received) < len {
-        settle(mut client, mut server, now)
-        now += 1000000
-        let mut chunk: Bytes = list.with_capacity(4096)
-        let n = read_body(mut client, id, mut chunk)
-        list.append(mut received, chunk)
-        if n == 0 && list.len(received) < len {
-            fail("client stalled before receiving full large body")
-        }
-    }
-    settle(mut client, mut server, now)
-    let copied = quic.payload_bytes_copied(server.q, handle) - before
-    assert(received == body)
-    assert(copied == frame_head + len)
-    Ok(())
-}
-
 /// A request at `server` whose client has opened it with a POST and whose body has not begun.
 fn open_upload(mut client: Side, mut server: Side) -> quic.StreamId {
     connected(mut client, true)

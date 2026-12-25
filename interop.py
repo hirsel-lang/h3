@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""HTTP/3 against aioquic at the version requirements.txt pins, in both roles.
+"""HTTP/3 against aioquic at both pinned versions, in both roles.
 
 Each side sends requests whose fields are static table entries, repeated custom fields and
 values longer than the dynamic table, with a body larger than the receiver's flow control
@@ -11,12 +11,14 @@ stops the rest with H3_NO_ERROR (RFC 9114 section 4.1). aioquic stops one reply 
 that request may end: those before, beside and after it finish.
 
 A field section uses the dynamic table exactly when its Required Insert Count is not zero, so
-its first byte is not zero (RFC 9204 section 4.5.1). Every direction must show such a section.
+its first byte is not zero (RFC 9204 section 4.5.1). Both versions of aioquic must encode dynamically.
+aioquic 1.7.2 also accepts dynamic sections and resumes blocked streams. With 1.9.3's
+zero-capacity decoder Hirsel must send only static references and literals.
 
 Certificates are checked throughout. aioquic trusts only an authority made for this run, and
 Hirsel pins the leaf that authority issued. A second authority and a wrong pin are refused.
 
-Usage: interop.py --endpoint BINARY --certs DIR
+Usage: interop.py --endpoint BINARY --certs DIR [--require-dynamic]
 DIR is the directory the endpoint was built to read.
 """
 import argparse
@@ -27,7 +29,7 @@ import sys
 from pathlib import Path
 
 from aioquic.asyncio import QuicConnectionProtocol, connect, serve
-from aioquic.h3.connection import H3Connection
+from aioquic.h3.connection import H3Connection, Setting
 from aioquic.h3.events import DataReceived, HeadersReceived
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.events import ConnectionTerminated, StreamReset
@@ -117,83 +119,12 @@ def issue(name, issuer=None):
     return builder.sign(signer_key, hashes.SHA256()), key
 
 
-def insert_count_increment(n):
-    """RFC 9204 section 4.4.3: 00, then n in a 6-bit prefix."""
-    if n < 63:
-        return bytes([n])
-    out, n = [63], n - 63
-    while n >= 128:
-        out.append(n % 128 + 128)
-        n //= 128
-    return bytes(out + [n])
-
-
-def prefixed(data, at, bits):
-    """An RFC 7541 section 5.1 integer and where it ends. IndexError when it is cut short."""
-    value, mask = data[at] & ((1 << bits) - 1), (1 << bits) - 1
-    at += 1
-    if value == mask:
-        shift = 0
-        while True:
-            value += (data[at] & 127) << shift
-            at, shift = at + 1, shift + 7
-            if data[at - 1] < 128:
-                break
-    return value, at
-
-
-class InsertCounts:
-    """aioquic's QPACK decoder, and the Insert Count Increments that aioquic never sends."""
-
-    def __init__(self, decoder, acknowledge):
-        self.decoder, self.acknowledge, self.unread = decoder, acknowledge, b''
-
-    def __getattr__(self, name):
-        return getattr(self.decoder, name)
-
-    def feed_encoder(self, data):
-        unblocked = self.decoder.feed_encoder(data)
-        self.unread += data
-        inserts = 0
-        while self.unread:
-            try:
-                end, inserted = self.instruction(self.unread)
-            except IndexError:
-                break
-            if end > len(self.unread):
-                break
-            self.unread, inserts = self.unread[end:], inserts + inserted
-        if inserts:
-            self.acknowledge(inserts)
-        return unblocked
-
-    @staticmethod
-    def instruction(data):
-        """Where the first encoder instruction ends, and whether it inserts (section 4.3)."""
-        if data[0] & 0x80:
-            _, at = prefixed(data, 0, 6)
-        elif data[0] & 0x40:
-            name, at = prefixed(data, 0, 5)
-            at += name
-        else:
-            _, at = prefixed(data, 0, 5)
-            return at, not data[0] & 0x20
-        value, at = prefixed(data, at, 7)
-        return at + value, True
-
-
 class RecordingH3(H3Connection):
     """aioquic's connection, noting which field sections used the dynamic table."""
-
-    # aioquic offers its peer no table by default. It cannot resume a blocked section, so
-    # Hirsel may only refer to entries that InsertCounts has acknowledged.
-    _max_table_capacity = property(lambda self: 4096, lambda self, value: None)
 
     def __init__(self, *args, **kwargs):
         self.sent_dynamic = self.received_dynamic = False
         super().__init__(*args, **kwargs)
-        self._decoder = InsertCounts(self._decoder, lambda n: self._send_qpack_instructions(
-            self._local_decoder_stream_id, insert_count_increment(n)))
 
     def _encode_headers(self, stream_id, headers):
         section = super()._encode_headers(stream_id, headers)
@@ -201,7 +132,9 @@ class RecordingH3(H3Connection):
         return section
 
     def _decode_headers(self, stream_id, frame_data):
-        self.received_dynamic |= frame_data[0] != 0
+        # aioquic passes None when resuming an already observed blocked section.
+        if frame_data is not None:
+            self.received_dynamic |= frame_data[0] != 0
         return super()._decode_headers(stream_id, frame_data)
 
 
@@ -233,7 +166,8 @@ class Peer(QuicConnectionProtocol):
             if isinstance(e, HeadersReceived):
                 message['sections'].append(list(e.headers))
                 if not self._quic.configuration.is_client and e.stream_id // 4 == self.reject:
-                    self.http.terminate_request(e.stream_id, error_code=H3_REQUEST_REJECTED)
+                    self._quic.reset_stream(e.stream_id, H3_REQUEST_REJECTED)
+                    self._quic.stop_stream(e.stream_id, H3_REQUEST_REJECTED)
             else:
                 message['body'] += e.data
                 half = len(message['body']) >= BODY // 2
@@ -284,9 +218,14 @@ def check_message(who, message, pseudo):
     require(trailers == wire(TRAILERS), f'{who}: trailers {trailers}')
 
 
-def check_dynamic(who, http):
+def check_dynamic(who, http, require_dynamic):
     require(http.sent_dynamic, f'{who}: aioquic never used the dynamic table')
-    require(http.received_dynamic, f'{who}: Hirsel never used the dynamic table')
+    capacity = http.sent_settings[Setting.QPACK_MAX_TABLE_CAPACITY]
+    blocked = http.sent_settings[Setting.QPACK_BLOCKED_STREAMS]
+    if require_dynamic:
+        require(capacity > 0 and blocked > 0, f'{who}: peer did not enable blocked streams')
+    require(http.received_dynamic == (capacity > 0),
+            f'{who}: Hirsel dynamic={http.received_dynamic} with peer capacity {capacity}')
 
 
 async def start(*argv):
@@ -340,7 +279,7 @@ async def hirsel_server(args, authority, other):
             answers.append(await peer.request())
             for answer in answers:
                 check_message('Hirsel server', answer, [(b':status', b'200')])
-            check_dynamic('Hirsel server', peer.http)
+            check_dynamic('Hirsel server', peer.http, args.require_dynamic)
     except BaseException:
         await stop(child)
         print((await child.stdout.read()).decode()[-2000:], file=sys.stderr)
@@ -409,13 +348,14 @@ async def hirsel_client(args, leaf, key):
     require(len(made) == 1 and len(made[0].finished) == ROUNDS - 2, 'aioquic did not finish every accepted request')
     for message in made[0].finished:
         check_message('aioquic server', message, REQUEST + [(b':path', b'/echo')])
-    check_dynamic('Hirsel client', made[0].http)
+    check_dynamic('Hirsel client', made[0].http, args.require_dynamic)
 
 
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--endpoint', type=Path, required=True)
     parser.add_argument('--certs', type=Path, required=True)
+    parser.add_argument('--require-dynamic', action='store_true', help='require bidirectional dynamic QPACK')
     args = parser.parse_args()
     args.endpoint = args.endpoint.resolve()
     authority, other = issue('interop authority'), issue('another authority')

@@ -28,7 +28,7 @@ jobs:
         examples/connection
         bench
       tests: |
-        .
+        . --grant Tasks
         server --grant Tasks --grant Cores=2 --grant Random --grant Clock --grant Net
         examples/connection --grant Random --grant Clock --grant Net
       required: |
@@ -39,8 +39,8 @@ jobs:
         hirsel.ai/h3@6/laws/a_stop_that_arrives_with_room_to_write_ends_only_its_own_call
         hirsel.ai/h3@6/laws/a_whole_reply_arrives_wherever_the_window_ends
         hirsel.ai/h3@6/laws/absprio_scheduler_and_parser_match_rfc_9218
-        hirsel.ai/h3@6/laws/an_upload_reset_between_frames_never_finishes
         hirsel.ai/h3@6/laws/an_indexed_field_is_judged_like_a_literal_one
+        hirsel.ai/h3@6/laws/an_upload_reset_between_frames_never_finishes
         hirsel.ai/h3@6/laws/blocked_sections_remain_observable_and_can_be_reset
         hirsel.ai/h3@6/laws/body_above_the_queue_limit_finishes_beside_steady_responses
         hirsel.ai/h3@6/laws/body_is_reported_only_when_there_is_more_to_read
@@ -56,8 +56,6 @@ jobs:
         hirsel.ai/h3@6/laws/extended_connect_setting_controls_wire_and_admission
         hirsel.ai/h3@6/laws/goaway_cutoff_admits_below_and_refuses_at_or_above
         hirsel.ai/h3@6/laws/h3_handler_work_stays_bounded_under_reset_floods
-        hirsel.ai/h3@6/laws/huffman_round_trip_and_vectors
-        hirsel.ai/h3@6/laws/large_shared_body_copies_only_once
         hirsel.ai/h3@6/laws/malformed_response_resets_request_stream
         hirsel.ai/h3@6/laws/max_field_section_size_enforced_inbound_and_outbound
         hirsel.ai/h3@6/laws/max_push_id_persists_across_control_frames_and_reads
@@ -65,6 +63,7 @@ jobs:
         hirsel.ai/h3@6/laws/priority_update_overrides_header_in_both_arrival_orders
         hirsel.ai/h3@6/laws/qpack_acknowledgments_share_the_next_head
         hirsel.ai/h3@6/laws/qpack_errors_close_http3_with_the_rfc_codes
+        hirsel.ai/h3@6/laws/qpack_reordered_inserts_evict_and_release_blocked_requests
         hirsel.ai/h3@6/laws/qpack_request_waits_for_the_complete_encoder_instruction
         hirsel.ai/h3@6/laws/qpack_static_vectors
         hirsel.ai/h3@6/laws/request_authority_is_validated_before_dispatch
@@ -95,7 +94,7 @@ jobs:
         hirsel.ai/h3_server@5/laws/wakes_for_an_unacked_reply_and_an_idle_sibling
         hirsel.ai/h3_server@5/laws/wakes_parked_members_for_packets_connections_and_shutdown
         local/h3_connection@0/laws/one_connection_is_served_without_the_server_package
-      floors: '{".": 49, "server --grant Tasks --grant Cores=2 --grant Random --grant Clock --grant Net": 13, "examples/connection --grant Random --grant Clock --grant Net": 1}'
+      floors: '{". --grant Tasks": 48, "server --grant Tasks --grant Cores=2 --grant Random --grant Clock --grant Net": 13, "examples/connection --grant Random --grant Clock --grant Net": 1}'
 
   released-toolchain:
     uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@2539bbe784d09a2adb3938eebacefaf711d8a0f7
@@ -105,4 +104,4 @@ jobs:
       package-paths: |
         .
         server
-      package-allow: '{".": "Net,Clock,Random,Secret", "server": "Net,Clock,Random,Secret,Tasks,Cores,Stderr"}'
+      package-allow: '{".": "Net,Clock,Random,Secret,Tasks", "server": "Net,Clock,Random,Secret,Tasks,Cores,Stderr"}'

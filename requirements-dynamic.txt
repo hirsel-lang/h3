@@ -1,0 +1,4 @@
+# Last stock aioquic with dynamic decoding and blocked-stream resumption.
+aioquic==1.7.2 \
+    --hash=sha256:4f85133486a7f39743acea265aa4a67696e0b4729864f747fc914a197210dfef
+-r requirements-common.txt

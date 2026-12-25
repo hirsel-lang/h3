@@ -1,12 +1,12 @@
-# HTTP/3 against the aioquic release requirements.txt pins, on every change to Hirsel source.
+# HTTP/3 against stock aioquic peers, on every change to Hirsel source.
 name: Interop
 on:
   push:
     branches: [main]
-    paths: ['**.hirsel', hirsel.hdata, hirsel.lock, interop.py, requirements.txt, interop/**,
+    paths: ['**.hirsel', hirsel.hdata, hirsel.lock, interop.py, 'requirements*.txt', interop/**,
             .github/workflows/interop.yml]
   pull_request:
-    paths: ['**.hirsel', hirsel.hdata, hirsel.lock, interop.py, requirements.txt, interop/**,
+    paths: ['**.hirsel', hirsel.hdata, hirsel.lock, interop.py, 'requirements*.txt', interop/**,
             .github/workflows/interop.yml]
   workflow_dispatch:
 
@@ -29,17 +29,23 @@ jobs:
         with:
           seed: bootstrap-58019dfa
           sha256: 57c1cc629cdcaf8cb7afcf2c9d92f0f6905f33e3d1feff682e928c16ae15750b
-      - name: Install the pinned aioquic
+      - name: Install the pinned aioquic peers
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" -q install --only-binary=:all: --require-hashes -r requirements.txt
+          python3 -m venv "$RUNNER_TEMP/dynamic"
+          "$RUNNER_TEMP/dynamic/bin/pip" -q install --only-binary=:all: --require-hashes -r requirements-dynamic.txt
       - name: Build the Hirsel endpoint
         run: |
           mkdir -p "$RUNNER_TEMP/certs"
           hirsel build interop --locked --grant Clock --grant Random --grant Stdout \
             --grant 'Net=UdpBind 127.0.0.1/32 0-65535;UdpSend 127.0.0.1/32 1-65535' \
             --dir "$RUNNER_TEMP/certs" -o "$RUNNER_TEMP/h3-interop"
-      - name: HTTP/3 against aioquic
+      - name: HTTP/3 against aioquic with a static-only decoder
         run: >-
           "$RUNNER_TEMP/venv/bin/python" interop.py --endpoint "$RUNNER_TEMP/h3-interop"
           --certs "$RUNNER_TEMP/certs"
+      - name: Bidirectional dynamic QPACK against aioquic
+        run: >-
+          "$RUNNER_TEMP/dynamic/bin/python" interop.py --require-dynamic
+          --endpoint "$RUNNER_TEMP/h3-interop" --certs "$RUNNER_TEMP/certs"

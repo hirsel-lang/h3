@@ -294,3 +294,150 @@ fn qpack_errors_close_http3_with_the_rfc_codes() -> Result[(), ()] {
     }
     Ok(())
 }
+
+/// Collect one QUIC packet per write batch so UDP can delay only the encoder.
+fn collect_packet(mut client: Side, now: u64, mut data: Bytes, mut packets: List[UdpTx]) {
+    let mut buf: Bytes = list.with_capacity(38400)
+    let mut tx: List[quic.Output] = list.with_capacity(33)
+    let _ = quic.poll(mut client.q, mut buf, mut tx, now)
+    let before = list.len(packets)
+    for p in tx {
+        if let Transmit(at: at, len: len, ..) = p {
+            list.push(mut packets, UdpTx(to: SERVER, at: list.len(data), len, ecn: 0, dscp: 0))
+            list.append(mut data, list.slice(buf, at, at + len))
+        }
+    }
+    assert(list.len(packets) == before + 1)
+    quic.committed(mut client.q, now, 1)
+}
+
+fn receive_packet(mut server: Side, mut socket: UdpSocket, now: u64) waits {
+    let mut data: Bytes = list.with_capacity(1536)
+    let mut packets: List[UdpPacket] = list.with_capacity(1)
+    assert(result.unwrap(host.udp_recv(mut socket, mut data, mut packets, Never)) == 1)
+    let UdpPacket(peer: peer, at: at, len: len, truncated: cut, ..) = packets[0]
+    assert(peer == CLIENT && !cut)
+    let mut input: List[quic.Event] = list.new()
+    quic.receive_datagram(mut server.q, mut input, now, CLIENT, 0, mut data, at, len)
+    if let Some(mut conn) = server.h {
+        result.unwrap(h3.receive(mut conn, mut server.q, input, mut server.events))
+    }
+}
+
+/// RFC 9204 §§4.4–4.5. A 64-byte table holds one 34-byte entry. The encoded count
+/// wraps every four inserts. Delay each encoder packet behind two references to it,
+/// cancelling alternating siblings while both are blocked.
+@test
+fn qpack_reordered_inserts_evict_and_release_blocked_requests(
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let (take world, clock) = std.sim.world.new(42, 0, 0)
+    let mut cfg = std.sim.udp.defaults()
+    cfg.reorder = 500000
+    cfg.reorder_ns = 1000000
+    // First draw chooses the ephemeral port, then one draw per datagram.
+    let mut draws: List[u64] = list.new()
+    list.push(mut draws, 0)
+    for _ in 0u64 .. 8 {
+        list.push(mut draws, 0)
+        list.push(mut draws, 0xffffffffffffffff)
+    }
+    let mut streams: List[List[u64]] = list.new()
+    list.push(mut streams, take draws)
+    let script = std.sim.world.Script(tail: None, streams: take streams)
+    let plan = std.sim.world.plan_from(script, 0)
+    let (
+        net,
+        take provider,
+    ) = std.sim.udp.start(tasks, cfg, take plan, take world, clock, list.new(), 65536)
+    let opts = UdpOptions(
+        slots: 2,
+        slot_bytes: 1536,
+        recv_bytes: 0,
+        send_bytes: 0,
+        busy_poll_us: 0,
+        stamps: None,
+    )
+    let (take outgoing, _) = result.unwrap(host.udp_bind(net, CLIENT, opts))
+    let (take incoming, _) = result.unwrap(host.udp_bind(net, SERVER, opts))
+    let mut tx = take outgoing
+    let mut rx = take incoming
+    let (c0, s0) = peers_with_streams(16)
+    let mut client = take c0
+    let mut server = take s0
+    settle(mut client, mut server, 1)
+    let mut limits = h3.defaults()
+    limits.qpack_max_table_capacity = 64
+    limits.qpack_blocked_streams = 2
+    connected_with_limits(mut server, false, limits)
+    let _ = raw_control(mut client)
+    let encoder = open_raw(mut client, false)
+    raw_send(mut client, encoder, b"\x02\x3f\x21", false)
+    settle(mut client, mut server, 1000000)
+    let mut feedback: Bytes = list.with_capacity(64)
+    let mut expected = b"\x03"
+    for i in 0u64 .. 8 {
+        let now = (2 * i + 2) * 1000000
+        let mut data: Bytes = list.new()
+        let mut packets: List[UdpTx] = list.new()
+        let value: u8 = int.narrow(97 + i)
+        let mut insert = b"\x41x\x01"
+        list.push(mut insert, value)
+        raw_send(mut client, encoder, insert, false)
+        collect_packet(mut client, now, mut data, mut packets)
+        let mut section = b"\x00\x80\xd1\xd7\x50\x0cexample.test\xc1\x10"
+        section[0] = int.narrow((i + 1) % 4 + 1)
+        let head = wire.frame(wire.FRAME_HEADERS, section)
+        let first = open_raw(mut client, true)
+        let second = open_raw(mut client, true)
+        raw_send(mut client, first, head, true)
+        raw_send(mut client, second, head, true)
+        collect_packet(mut client, now, mut data, mut packets)
+        assert(result.unwrap(host.udp_send(mut tx, data, packets, Never)) == 2)
+        receive_packet(mut server, mut rx, now)
+        assert(list.len(server.events) == 0)
+        let cancel = if i % 2 == 0 {
+            first
+        } else {
+            second
+        }
+        let keep = if i % 2 == 0 {
+            second
+        } else {
+            first
+        }
+        if let Some(mut conn) = server.h {
+            assert(h3.decoder_usage(conn) == (order.min(i, 1) * 34, i, 2))
+            result.unwrap(h3.reset_stream(mut conn, mut server.q, cancel, 0x10c))
+        }
+        check_blocked(server, Some((keep, i + 1)))
+        receive_packet(mut server, mut rx, now + 1000000)
+        check_blocked(server, None)
+        if let Some(conn) = server.h {
+            assert(h3.decoder_usage(conn) == (34, i + 1, 0))
+        }
+        assert(list.len(server.events) == 1)
+        if let Requested(id, req, true) = server.events[0] {
+            assert(id == keep)
+            let mut fields = get()
+            list.push(mut fields, f(b"x", list.slice(insert, 3, 4)))
+            assert(listed(message.fields(req), 0) == fields)
+        } else {
+            fail("expected one complete request after the insert")
+        }
+        list.clear(mut server.events)
+        answer(mut server, keep, 200, list.new(), true)
+        release_slot(mut server, keep)
+        settle(mut client, mut server, now + 1000000)
+        let StreamId(cancel_id) = cancel
+        let StreamId(keep_id) = keep
+        list.push(mut expected, 0x40 | int.narrow(cancel_id))
+        list.push(mut expected, 1)
+        list.push(mut expected, 0x80 | int.narrow(keep_id))
+        let handle = option.unwrap(client.handle)
+        assert(!result.unwrap(quic.read(mut client.q, handle, StreamId(11), mut feedback)))
+        assert(feedback == expected)
+    }
+    let _ = task.cancel_join(take provider)
+    Ok(())
+}

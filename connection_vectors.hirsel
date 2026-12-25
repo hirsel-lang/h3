@@ -1,0 +1,4 @@
+/// Test-only view of the HTTP/3 decoder's resident bytes, inserts and blocked streams.
+pkg fn decoder_usage(h: Connection) -> (u64, u64, u64) noalloc {
+    qpack.decoder_usage(h.decode)
+}
