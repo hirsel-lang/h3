@@ -20,8 +20,8 @@ jobs:
   laws:
     uses: hirsel-lang/.github/.github/workflows/package-laws.yml@2539bbe784d09a2adb3938eebacefaf711d8a0f7
     with:
-      seed: bootstrap-ab12d5dd
-      seed-sha256: 23ce11433df3ae93ae920b2cb94e0fe3cc22eb4975c68245c43f48cd35776f5b
+      seed: bootstrap-58019dfa
+      seed-sha256: 57c1cc629cdcaf8cb7afcf2c9d92f0f6905f33e3d1feff682e928c16ae15750b
       paths: |
         .
         server
@@ -97,8 +97,8 @@ jobs:
   released-toolchain:
     uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@2539bbe784d09a2adb3938eebacefaf711d8a0f7
     with:
-      seed: bootstrap-ab12d5dd
-      seed-sha256: 23ce11433df3ae93ae920b2cb94e0fe3cc22eb4975c68245c43f48cd35776f5b
+      seed: bootstrap-58019dfa
+      seed-sha256: 57c1cc629cdcaf8cb7afcf2c9d92f0f6905f33e3d1feff682e928c16ae15750b
       package-paths: |
         .
         server
