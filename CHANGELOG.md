@@ -1,5 +1,12 @@
 # Changelog
 
+## h3 6.0.2 and h3_server 5.0.2
+
+- Index active exchanges by stream ID with `swap_remove`, store per-exchange outgoing prefixes directly on `Exchange`, retain `encoder_buf` across dynamic QPACK bursts, and unblock only streams currently waiting in the QPACK decoder.
+- Index pending QPACK encoder sections per stream to eliminate quadratic `can_block` scans and linear `receive_decoder` shifts while keeping decoder feedback and section discard allocation-free.
+- Raise connection working-buffer retention to 8 KiB (bounded by `Limits`), pool up to four recycled `qpack.Fields`, buffer up to 16-byte frame heads in `stream.Reader` for single-read framing, and avoid detaching the shared read buffer on partial `HEADERS`.
+- Add `SETTINGS_MAX_FIELD_SECTION_SIZE` inbound/outbound boundary laws and re-home static QPACK, Huffman, and reviewed QPACK corpus laws into `h3`.
+
 ## 6.0.1
 
 - Move to `hirsel.ai/quic` 3.0.1 (`h3_server` 5.0.1).

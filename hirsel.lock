@@ -11,14 +11,14 @@ pkg_v1.Lock(
         )),
         ("hirsel.ai/h3@6", LockRow(
             kind: Member(
-                version: "6.0.1",
+                version: "6.0.2",
                 dir: ".",
             ),
             edges: ["hirsel.ai/bitpack@1", "hirsel.ai/http_wire@1", "hirsel.ai/quic@3", "std@1"],
         )),
         ("hirsel.ai/h3_server@5", LockRow(
             kind: Member(
-                version: "5.0.1",
+                version: "5.0.2",
                 dir: "server",
             ),
             edges: ["hirsel.ai/h3@6", "hirsel.ai/quic@3", "std@1"],

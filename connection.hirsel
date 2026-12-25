@@ -57,6 +57,12 @@ type BodyWrite {
     copies: bool
 }
 
+type ExchangePrefix {
+    data: Bytes,
+    at: u64,
+    fin: bool
+}
+
 type Exchange {
     id: quic.StreamId,
     reader: stream.Reader,
@@ -65,6 +71,7 @@ type Exchange {
     connect_request: bool,
     remaining: Option[u64],
     waiting: Option[Bytes],
+    prefix: Option[ExchangePrefix],
     body_writer: Option[BodyWrite],
     sent_final: bool,
     sent_fin: bool,
@@ -76,10 +83,11 @@ type Exchange {
 type Prefix {
     id: quic.StreamId,
     data: Bytes,
-    fin: bool
+    at: u64
 }
 
-/// Bytes that found no room in QUIC yet, by stream, up to limit in all. Bodies wait elsewhere.
+/// Bytes that found no room in QUIC yet, up to limit in all. Request prefixes live on their
+/// Exchange; prefixes holds only the three critical unidirectional streams. Bodies wait elsewhere.
 type Outbox {
     limit: u64,
     prefixes: List[Prefix],
@@ -110,8 +118,10 @@ pub opaque type Connection {
     encode: qpack.Encoder,
     feedback: Bytes,
     exchanges: List[Exchange],
+    exchange_slots: Map[quic.StreamId, u64],
     out: Outbox,
-    spare: Option[qpack.Fields],
+    spares: Inline[Option[qpack.Fields], 4],
+    spare_count: u64,
     reading: Option[Bytes],
     frame: Bytes,
     instructions: Bytes,
@@ -131,11 +141,12 @@ fn setting(s: wire.Settings, id: u64, fallback: u64) -> u64 noalloc {
     }
 }
 
-/// Sends data and then body, and returns how much of body QUIC took. What it has no room for of
-/// data is queued, and then none of body is taken. fin ends the stream after both, or is left to
-/// whoever sends the rest of body.
-fn send_joined(
+/// Sends data and then body for an exchange, returning how much of body QUIC took. What it has
+/// no room for of data stays on the exchange's prefix, and then none of body is taken. fin ends
+/// the stream after both, or is left to whoever sends the rest of body.
+fn send_exchange_joined(
     mut out: Outbox,
+    mut prefix: Option[ExchangePrefix],
     mut e: quic.Endpoint,
     c: quic.ConnectionHandle,
     id: quic.StreamId,
@@ -148,33 +159,47 @@ fn send_joined(
         return Error(Capacity)
     }
     let ends = fin && list.is_empty(body)
-    for i in 0u64 .. list.len(out.prefixes) {
-        if out.prefixes[i].id == id {
-            list.append(mut out.prefixes[i].data, data)
-            out.prefixes[i].fin = ends
-            out.queued += n
-            return Ok(0)
-        }
+    if let Some(mut p) = prefix {
+        list.append(mut p.data, data)
+        p.fin = ends
+        out.queued += n
+        return Ok(0)
     }
     let written = quic.write_joined(mut e, c, id, data, body, fin) ?=> |err| Transport(err)
     if written < n {
         let rest: Bytes = clone(list.slice(data, written, n))
-        list.push(mut out.prefixes, Prefix(id: id, data: take rest, fin: ends))
+        prefix = Some(ExchangePrefix(data: take rest, at: 0, fin: ends))
         out.queued += n - written
         return Ok(0)
     }
     Ok(written - n)
 }
 
-fn send_prefix(
+/// Sends bytes on one of the three critical unidirectional streams.
+fn send_critical_prefix(
     mut out: Outbox,
     mut e: quic.Endpoint,
     c: quic.ConnectionHandle,
     id: quic.StreamId,
     data: Bytes,
-    fin: bool,
 ) -> Result[(), Error] {
-    let _ = send_joined(mut out, mut e, c, id, data, b"", fin)?
+    let n = list.len(data)
+    if n > out.limit - out.queued {
+        return Error(Capacity)
+    }
+    for i in 0u64 .. list.len(out.prefixes) {
+        if out.prefixes[i].id == id {
+            list.append(mut out.prefixes[i].data, data)
+            out.queued += n
+            return Ok(())
+        }
+    }
+    let written = quic.write(mut e, c, id, data, false) ?=> |err| Transport(err)
+    if written < n {
+        let rest: Bytes = clone(list.slice(data, written, n))
+        list.push(mut out.prefixes, Prefix(id: id, data: take rest, at: 0))
+        out.queued += n - written
+    }
     Ok(())
 }
 
@@ -196,39 +221,76 @@ fn send_feedback(mut h: Connection, mut e: quic.Endpoint) -> Result[(), u64] {
         return Ok(())
     }
     let dec_stream = h.local[2]
-    if let Error(_) = send_prefix(mut h.out, mut e, h.handle, dec_stream, h.feedback, false) {
+    if let Error(_) = send_critical_prefix(mut h.out, mut e, h.handle, dec_stream, h.feedback) {
         if list.len(h.feedback) > h.out.limit {
             return Error(wire.H3_EXCESSIVE_LOAD)
         }
         return Ok(())
     }
-    reuse(mut h.feedback)
+    let cap = order.min(spare_limit(h.limits), u32_size(h.limits.queued_prefix_bytes))
+    reuse(mut h.feedback, cap)
     Ok(())
 }
 
-/// How much storage each of a connection's working buffers keeps for its next message.
-const SPARE_BYTES: u64 = 1024
+/// Maximum storage each of a connection's working buffers keeps for its next message.
+const SPARE_BYTES: u64 = 8192
 
-/// Empties a working buffer, and gives its storage back when it has grown past SPARE_BYTES.
-fn reuse(mut buf: Bytes) noalloc {
-    if list.capacity(buf) > SPARE_BYTES {
+/// Maximum decoded field lists pooled across batched events.
+const SPARE_FIELDS: u64 = 4
+
+fn spare_limit(limits: Limits) -> u64 noalloc {
+    order.min(
+        SPARE_BYTES,
+        order.max(u32_size(limits.field_section_bytes), u32_size(limits.encoded_headers_bytes)),
+    )
+}
+
+/// Empties a working buffer, and gives its storage back when it has grown past cap.
+fn reuse(mut buf: Bytes, cap: u64) noalloc {
+    if list.capacity(buf) > cap {
         buf = list.new()
     } else {
         list.clear(mut buf)
     }
 }
 
-fn flush_prefix(mut h: Connection, mut e: quic.Endpoint, id: quic.StreamId) -> Result[bool, Error] {
+fn flush_critical_prefix(
+    mut h: Connection,
+    mut e: quic.Endpoint,
+    id: quic.StreamId,
+) -> Result[bool, Error] {
     for i in 0u64 .. list.len(h.out.prefixes) {
         if h.out.prefixes[i].id == id {
-            let Prefix(data: take data, fin: fin, ..) = list.remove(mut h.out.prefixes, i)
-            let n = list.len(data)
-            h.out.queued -= n
-            send_prefix(mut h.out, mut e, h.handle, id, data, fin)?
-            return Ok(h.out.queued == 0 || !has_prefix(h, id))
+            let len = list.len(h.out.prefixes[i].data)
+            let rem = list.slice(h.out.prefixes[i].data, h.out.prefixes[i].at, len)
+            let written = quic.write(mut e, h.handle, id, rem, false) ?=> |err| Transport(err)
+            h.out.prefixes[i].at += written
+            h.out.queued -= written
+            if h.out.prefixes[i].at == len {
+                let _ = list.swap_remove(mut h.out.prefixes, i)
+                return Ok(true)
+            }
+            return Ok(false)
         }
     }
     Ok(true)
+}
+
+fn flush_exchange_prefix(mut h: Connection, mut e: quic.Endpoint, k: u64) -> Result[bool, Error] {
+    let id = h.exchanges[k].id
+    let mut done = true
+    if let Some(mut p) = h.exchanges[k].prefix {
+        let len = list.len(p.data)
+        let rem = list.slice(p.data, p.at, len)
+        let written = quic.write(mut e, h.handle, id, rem, p.fin) ?=> |err| Transport(err)
+        p.at += written
+        h.out.queued -= written
+        done = p.at == len
+    }
+    if done {
+        h.exchanges[k].prefix = None
+    }
+    Ok(done)
 }
 
 /// The peer has stopped this stream and QUIC takes no more bytes for it. The Stopped event that
@@ -241,23 +303,13 @@ fn peer_stopped(h: Connection, e: quic.Endpoint, id: quic.StreamId, error: Error
     }
 }
 
-fn has_prefix(h: Connection, id: quic.StreamId) -> bool noalloc {
+fn has_critical_prefix(h: Connection, id: quic.StreamId) -> bool noalloc {
     for p in h.out.prefixes {
         if p.id == id {
             return true
         }
     }
     false
-}
-
-fn forget_prefix(mut h: Connection, id: quic.StreamId) noalloc {
-    for i in 0u64 .. list.len(h.out.prefixes) {
-        if h.out.prefixes[i].id == id {
-            let p = list.remove(mut h.out.prefixes, i)
-            h.out.queued -= list.len(p.data)
-            return
-        }
-    }
 }
 
 /// Whether start accepts these limits.
@@ -301,8 +353,10 @@ pub fn start(
         encode: take en,
         feedback: list.new(),
         exchanges: list.new(),
+        exchange_slots: map.new(),
         out: Outbox(limit: u32_size(limits.queued_prefix_bytes), prefixes: list.new(), queued: 0),
-        spare: None,
+        spares: [None, None, None, None],
+        spare_count: 0,
         reading: None,
         frame: list.new(),
         instructions: list.new(),
@@ -322,7 +376,7 @@ pub fn start(
         list.push(mut h.local, id)
         quic.priority(mut e, handle, id, quic.Priority(urgency: 0, then_high: 0, order: 0, then: 0))
             ?=> |err| Transport(err)
-        send_prefix(mut h.out, mut e, h.handle, id, data, false)?
+        send_critical_prefix(mut h.out, mut e, h.handle, id, data)?
     }
     Ok(take h)
 }
@@ -336,6 +390,7 @@ fn exchange(id: quic.StreamId) -> Exchange {
         connect_request: false,
         remaining: None,
         waiting: None,
+        prefix: None,
         body_writer: None,
         sent_final: false,
         sent_fin: false,
@@ -346,12 +401,7 @@ fn exchange(id: quic.StreamId) -> Exchange {
 }
 
 fn find(h: Connection, id: quic.StreamId) -> Option[u64] noalloc {
-    for k in 0u64 .. list.len(h.exchanges) {
-        if h.exchanges[k].id == id {
-            return Some(k)
-        }
-    }
-    None
+    option.copied(map.get(h.exchange_slots, id))
 }
 
 fn apply_priority(
@@ -425,6 +475,7 @@ fn start_exchange(mut h: Connection, id: quic.StreamId) {
         x.priority = Some(p)
         x.priority_updated = true
     }
+    map.insert(mut h.exchange_slots, id, list.len(h.exchanges))
     list.push(mut h.exchanges, take x)
 }
 
@@ -534,12 +585,13 @@ const STATUS_SIZE: u64 = 7 + 3 + qpack.FIELD_OVERHEAD
 fn send_fields(
     mut h: Connection,
     mut e: quic.Endpoint,
-    id: quic.StreamId,
+    k: u64,
     status: Option[u16],
     fields: qpack.Fields,
     body: Bytes,
     fin: bool,
 ) -> Result[u64, Error] {
+    let id = h.exchanges[k].id
     let mut size = qpack.size(fields)
     if status != None {
         size += STATUS_SIZE
@@ -573,16 +625,26 @@ fn send_fields(
         let enc_stream = h.local[1]
         if let Error(
             error,
-        ) = send_prefix(mut h.out, mut e, h.handle, enc_stream, h.instructions, false) {
+        ) = send_critical_prefix(mut h.out, mut e, h.handle, enc_stream, h.instructions) {
             quic.close(mut e, h.handle, wire.H3_CLOSED_CRITICAL_STREAM, b"")
             return Error(error)
         }
     }
     let _ = send_feedback(mut h, mut e)
+    let cap = spare_limit(h.limits)
     let head = list.slice(h.frame, at, list.len(h.frame))
-    let sent = send_joined(mut h.out, mut e, h.handle, id, head, body, fin)
-    reuse(mut h.frame)
-    reuse(mut h.instructions)
+    let sent = send_exchange_joined(
+        mut h.out,
+        mut h.exchanges[k].prefix,
+        mut e,
+        h.handle,
+        id,
+        head,
+        body,
+        fin,
+    )
+    reuse(mut h.frame, cap)
+    reuse(mut h.instructions, order.min(cap, u32_size(h.limits.queued_prefix_bytes)))
     match sent {
         Ok(taken) => Ok(taken),
         Error(error) => {
@@ -612,12 +674,13 @@ pub fn request(
         return Error(State)
     }
     let id = quic.open(mut e, h.handle, true) ?=> |err| Transport(err)
-    if let Error(error) = send_fields(mut h, mut e, id, None, fields, b"", fin) {
+    start_exchange(mut h, id)
+    let k = list.len(h.exchanges) - 1
+    if let Error(error) = send_fields(mut h, mut e, k, None, fields, b"", fin) {
+        clear_exchange(mut h, k)
         stream.refuse(mut e, h.handle, id, wire.H3_INTERNAL_ERROR)
         return Error(error)
     }
-    start_exchange(mut h, id)
-    let k = list.len(h.exchanges) - 1
     h.exchanges[k].head_request = qpack.value(fields, head.method) == string.as_bytes("HEAD")
     h.exchanges[k].connect_request = qpack.value(fields, head.method) == string.as_bytes("CONNECT")
     h.exchanges[k].sent_final = true
@@ -658,7 +721,7 @@ pub fn respond(
     }
     // Like trailers, the caller's fields hold no pseudo-header field: :status is the only one.
     message.trailers(fields) ?=> |_| Message
-    let _ = send_fields(mut h, mut e, id, Some(status), fields, b"", fin)?
+    let _ = send_fields(mut h, mut e, k, Some(status), fields, b"", fin)?
     h.exchanges[k].sent_final = status >= 200
     h.exchanges[k].sent_fin = fin
     Ok(())
@@ -680,7 +743,7 @@ pub fn finish_with(
         return Error(State)
     }
     message.trailers(fields) ?=> |_| Message
-    let taken = send_fields(mut h, mut e, id, Some(status), fields, body, true)?
+    let taken = send_fields(mut h, mut e, k, Some(status), fields, body, true)?
     if taken < list.len(body) {
         let rest: Bytes = clone(list.slice(body, taken, list.len(body)))
         let mut writer = body_write(quic.payload_whole(shared.new(take rest)), true)
@@ -744,7 +807,7 @@ fn write_body(
 
 fn flush_body(mut h: Connection, mut e: quic.Endpoint, k: u64) -> Result[(), Error] {
     let id = h.exchanges[k].id
-    if has_prefix(h, id) {
+    if option.is_some(h.exchanges[k].prefix) {
         return Ok(())
     }
     let mut clear = false
@@ -806,7 +869,7 @@ pub fn send_trailers(
         return Error(State)
     }
     message.trailers(fields) ?=> |_| Message
-    let _ = send_fields(mut h, mut e, id, None, fields, b"", true)?
+    let _ = send_fields(mut h, mut e, k, None, fields, b"", true)?
     h.exchanges[k].sent_fin = true
     Ok(())
 }
@@ -836,11 +899,22 @@ pub fn release(mut h: Connection, mut e: quic.Endpoint, id: quic.StreamId) -> Re
     Ok(())
 }
 
+fn take_fields(mut h: Connection) -> qpack.Fields {
+    if h.spare_count > 0 {
+        h.spare_count -= 1
+        if let Some(take spare) = replace(mut h.spares[h.spare_count], None) {
+            return take spare
+        }
+    }
+    qpack.empty_fields()
+}
+
 fn keep_fields(mut h: Connection, take fields: qpack.Fields) noalloc {
-    if qpack.held(fields) <= SPARE_BYTES {
+    if h.spare_count < SPARE_FIELDS && qpack.held(fields) <= spare_limit(h.limits) {
         let mut spare = take fields
         qpack.clear(mut spare)
-        h.spare = Some(take spare)
+        h.spares[h.spare_count] = Some(take spare)
+        h.spare_count += 1
     }
 }
 
@@ -870,10 +944,7 @@ fn consume_headers(
 ) -> Result[bool, stream.Fault] {
     let id = h.exchanges[k].id
     let quic.StreamId(n) = id
-    let mut fields = match replace(mut h.spare, None) {
-        Some(take spare) => spare,
-        None => qpack.empty_fields(),
-    }
+    let mut fields = take_fields(mut h)
     let mut valid = 0u64
     let decoded = qpack.decode_marked(
         mut h.decode,
@@ -977,7 +1048,7 @@ fn message_readable(
         None => list.with_capacity(256),
     }
     let read = read_message(mut h, mut e, k, mut buf, mut events)
-    if list.capacity(buf) <= SPARE_BYTES {
+    if list.capacity(buf) <= spare_limit(h.limits) {
         h.reading = Some(take buf)
     }
     read
@@ -1124,12 +1195,18 @@ pub fn quiescent(h: Connection) -> bool noalloc {
     active_exchanges(h) == 0
 }
 
-fn clear_exchange(mut h: Connection, k: u64) noalloc {
-    let x = list.remove(mut h.exchanges, k)
-    forget_prefix(mut h, x.id)
+fn clear_exchange(mut h: Connection, k: u64) {
+    let x = list.swap_remove(mut h.exchanges, k)
+    if let Some(p) = x.prefix {
+        h.out.queued -= list.len(p.data) - p.at
+    }
+    let _ = map.remove(mut h.exchange_slots, x.id)
+    if k < list.len(h.exchanges) {
+        map.insert(mut h.exchange_slots, h.exchanges[k].id, k)
+    }
 }
 
-fn finish_exchange(mut h: Connection, k: u64) noalloc {
+fn finish_exchange(mut h: Connection, k: u64) {
     if h.exchanges[k].tx_done {
         if let End = h.exchanges[k].phase {
             clear_exchange(mut h, k)
@@ -1216,7 +1293,7 @@ fn qpack_encoder_readable(
     id: quic.StreamId,
     mut events: List[Event],
 ) -> Result[(), u64] {
-    // Most of a connection's life nothing is waiting here, so an idle one holds no buffer.
+    // An idle connection holds no buffer until the peer writes to the QPACK encoder stream.
     if list.capacity(h.encoder_buf) == 0 {
         let capacity = u32_size(h.limits.qpack_max_table_capacity)
         h.encoder_buf = list.with_capacity(4 * capacity + 32)
@@ -1224,25 +1301,26 @@ fn qpack_encoder_readable(
     loop {
         let (_, before, _) = qpack.decoder_usage(h.decode)
         let full = control.read_qpack_encoder(mut h.decode, mut e, h.handle, id, mut h.encoder_buf)?
-        let (_, after, _) = qpack.decoder_usage(h.decode)
+        let (_, after, blocked) = qpack.decoder_usage(h.decode)
         if after > before {
             qpack.insert_count_increment(after - before, mut h.feedback)
             owe_feedback(mut h, mut e)?
-            let mut k = 0u64
-            while k < list.len(h.exchanges) {
-                let s = h.exchanges[k].id
-                if h.exchanges[k].waiting != None {
-                    handle_read(mut h, mut e, s, mut events)?
-                }
-                if let Some(i) = find(h, s) {
-                    k = i + 1
+            if blocked > 0 {
+                let mut j = 0u64
+                while let Some((raw, required)) = qpack.blocked_stream(h.decode, j) {
+                    if required <= after {
+                        let s: quic.StreamId = StreamId(raw)
+                        handle_read(mut h, mut e, s, mut events)?
+                        if qpack.blocked_stream(h.decode, j) == Some((raw, required)) {
+                            j += 1
+                        }
+                    } else {
+                        j += 1
+                    }
                 }
             }
         }
         if !full {
-            if list.len(h.encoder_buf) == 0 {
-                h.encoder_buf = list.new()
-            }
             return Ok(())
         }
     }
@@ -1359,9 +1437,10 @@ fn opened(mut h: Connection, mut e: quic.Endpoint, id: quic.StreamId) -> Result[
 
 /// RFC 9114 §4.1: a server that answered early asks for no more of the request. QUIC has
 /// reset the sending half; the response keeps coming.
-fn end_upload(mut h: Connection, k: u64) noalloc {
-    let id = h.exchanges[k].id
-    forget_prefix(mut h, id)
+fn end_upload(mut h: Connection, k: u64) {
+    if let Some(p) = replace(mut h.exchanges[k].prefix, None) {
+        h.out.queued -= list.len(p.data) - p.at
+    }
     h.exchanges[k].body_writer = None
     h.exchanges[k].sent_fin = true
     h.exchanges[k].tx_done = true
@@ -1420,8 +1499,11 @@ fn take_event(
         Writable(conn, id) if conn == c => {
             // QUIC refuses these bytes once the peer has stopped the stream or closed the
             // connection. The event that says so comes later in the input and ends the call.
-            if let Ok(true) = flush_prefix(mut h, mut e, id) {
-                if let Some(k) = find(h, id) {
+            let quic.StreamId(n) = id
+            if n & 2 != 0 {
+                let _ = flush_critical_prefix(mut h, mut e, id)
+            } else if let Some(k) = find(h, id) {
+                if let Ok(true) = flush_exchange_prefix(mut h, mut e, k) {
                     let _ = flush_body(mut h, mut e, k)
                 }
             }
@@ -1448,11 +1530,17 @@ fn take_event(
                 list.push(mut events, Cancelled(x.id, wire.H3_REQUEST_CANCELLED))
             }
             list.clear(mut h.exchanges)
+            h.exchange_slots = map.new()
             qpack.clear_blocked(mut h.decode)
             list.clear(mut h.prefaces)
             list.clear(mut h.out.prefixes)
             list.clear(mut h.feedback)
             list.clear(mut h.updates)
+            h.encoder_buf = list.new()
+            while h.spare_count > 0 {
+                h.spare_count -= 1
+                h.spares[h.spare_count] = None
+            }
             h.out.queued = 0
         },
         _ => (),
@@ -1507,7 +1595,7 @@ pub fn begin_shutdown(mut h: Connection, mut e: quic.Endpoint) -> Result[(), Err
         wire.MAX_VARINT - 3
     }
     let ctrl_stream = h.local[0]
-    send_prefix(mut h.out, mut e, h.handle, ctrl_stream, wire.goaway(first), false)?
+    send_critical_prefix(mut h.out, mut e, h.handle, ctrl_stream, wire.goaway(first))?
     h.local_goaway = Some(first)
     Ok(())
 }
@@ -1516,7 +1604,7 @@ pub fn begin_shutdown(mut h: Connection, mut e: quic.Endpoint) -> Result[(), Err
 /// begin_shutdown this means the first GOAWAY arrived and finish_shutdown may follow
 /// (RFC 9114 section 5.2).
 pub fn goaway_acknowledged(h: Connection, e: quic.Endpoint) -> bool noalloc {
-    !has_prefix(h, h.local[0]) && quic.stream_held(e, h.handle, h.local[0]) == 0
+    !has_critical_prefix(h, h.local[0]) && quic.stream_held(e, h.handle, h.local[0]) == 0
 }
 
 /// Refuse streams beyond the highest request admitted so far and drain accepted exchanges.
@@ -1531,7 +1619,7 @@ pub fn finish_shutdown(mut h: Connection, mut e: quic.Endpoint) -> Result[(), Er
         }
     }
     let ctrl_stream = h.local[0]
-    send_prefix(mut h.out, mut e, h.handle, ctrl_stream, wire.goaway(cutoff), false)?
+    send_critical_prefix(mut h.out, mut e, h.handle, ctrl_stream, wire.goaway(cutoff))?
     h.local_goaway = Some(cutoff)
     list.clear(mut h.updates)
     Ok(())
@@ -1553,5 +1641,5 @@ pub fn update(
     let (value, len) = http_wire.priority.field_value(p)
     let frame = wire.priority_update(n, bytebuf.view_inline(value, 0, len))
     let ctrl_stream = h.local[0]
-    send_prefix(mut h.out, mut e, h.handle, ctrl_stream, frame, false)
+    send_critical_prefix(mut h.out, mut e, h.handle, ctrl_stream, frame)
 }

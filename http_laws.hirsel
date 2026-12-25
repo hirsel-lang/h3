@@ -2224,3 +2224,150 @@ fn qpack_acknowledgments_share_the_next_head() -> Result[(), ()] {
     assert(quic.received(client.q, c, decoder_stream) >= told + 16)
     Ok(())
 }
+
+/// bug: Outbound requests/responses ignore the peer's SETTINGS_MAX_FIELD_SECTION_SIZE (or
+/// undercount `:status` by 42 bytes), or inbound field sections one byte over
+/// `limits.field_section_bytes` are admitted or close the whole connection instead of
+/// resetting only the offending stream with H3_MESSAGE_ERROR.
+/// oracle: RFC 9114 §4.2.2 (field section size = sum of name + value + 32; refusal is
+/// H3_MESSAGE_ERROR = 0x10e) and §7.2.4.1 (SETTINGS_MAX_FIELD_SECTION_SIZE = 0x06).
+@test
+fn max_field_section_size_enforced_inbound_and_outbound() -> Result[(), ()] {
+    // 1. Outbound enforcement in both directions (including `:status` = 7 + 3 + 32 = 42 bytes).
+    let (mut client, mut server) = peers()
+    settle(mut client, mut server, 1)
+    let mut client_limits = h3.defaults()
+    client_limits.field_section_bytes = 100
+    let mut server_limits = h3.defaults()
+    server_limits.field_section_bytes = 240
+    connected_with_limits(mut client, true, client_limits)
+    connected_with_limits(mut server, false, server_limits)
+    settle(mut client, mut server, 1000000)
+
+    let mut req_fit = get()
+    list.push(mut req_fit, f(b"x-pad", list.filled(25, b'a')))
+    let req_fit_fields = flat(req_fit)
+    assert(qpack.size(req_fit_fields) == 240)
+
+    let mut req_over = get()
+    list.push(mut req_over, f(b"x-pad", list.filled(26, b'a')))
+    let req_over_fields = flat(req_over)
+    assert(qpack.size(req_over_fields) == 241)
+
+    if let Some(mut conn) = client.h {
+        if let Error(Capacity) = h3.request(mut conn, mut client.q, req_over_fields, true) {} else {
+            fail("client sent a request over peer SETTINGS_MAX_FIELD_SECTION_SIZE")
+        }
+    } else {
+        fail("missing client")
+    }
+    let req_id = if let Some(mut conn) = client.h {
+        result.unwrap(h3.request(mut conn, mut client.q, req_fit_fields, true))
+    } else {
+        fail("missing client")
+    }
+    settle(mut client, mut server, 2000000)
+    let mut saw_req = false
+    for ev in server.events {
+        if let Requested(id, _, true) = ev {
+            if id == req_id {
+                saw_req = true
+            }
+        }
+    }
+    assert(saw_req)
+
+    // `:status 200` adds 42 bytes: 42 + (5 + 21 + 32) = 100 fits; 42 + (5 + 22 + 32) = 101 fails.
+    let resp_fit = flat(list_f1(f(b"x-pad", list.filled(21, b'b'))))
+    let resp_over = flat(list_f1(f(b"x-pad", list.filled(22, b'b'))))
+    assert(qpack.size(resp_fit) == 58)
+    assert(qpack.size(resp_over) == 59)
+    if let Some(mut conn) = server.h {
+        if let Error(
+            Capacity,
+        ) = h3.respond(mut conn, mut server.q, req_id, 200, resp_over, true) {} else {
+            fail("server respond exceeded peer SETTINGS_MAX_FIELD_SECTION_SIZE")
+        }
+        if let Error(
+            Capacity,
+        ) = h3.finish_with(mut conn, mut server.q, req_id, 200, resp_over, b"ok") {} else {
+            fail("server finish_with exceeded peer SETTINGS_MAX_FIELD_SECTION_SIZE")
+        }
+        result.unwrap(h3.finish_with(mut conn, mut server.q, req_id, 200, resp_fit, b"ok"))
+        result.unwrap(h3.release(mut conn, mut server.q, req_id))
+    } else {
+        fail("missing server")
+    }
+    settle(mut client, mut server, 3000000)
+    let mut saw_resp = false
+    for ev in client.events {
+        if let Responded(id, r) = ev {
+            if id == req_id && r.status == 200 {
+                saw_resp = true
+            }
+        }
+    }
+    assert(saw_resp)
+    let mut body: Bytes = list.with_capacity(8)
+    assert(read_body(mut client, req_id, mut body) == 2 && body == b"ok")
+    assert(finished(client, req_id))
+
+    // 2. Inbound server refusal: raw peer ignores SETTINGS and sends 240 B (ok), 241 B (reset
+    //    with H3_MESSAGE_ERROR), then 178 B (connection still healthy).
+    let (mut raw_client, mut bound_server) = peers()
+    settle(mut raw_client, mut bound_server, 1)
+    connected_with_limits(mut bound_server, false, server_limits)
+    let _ = raw_control(mut raw_client)
+    let rc = option.unwrap(raw_client.handle)
+    let s_fit = result.unwrap(quic.open(mut raw_client.q, rc, true))
+    let s_over = result.unwrap(quic.open(mut raw_client.q, rc, true))
+    let s_after = result.unwrap(quic.open(mut raw_client.q, rc, true))
+    raw_send(mut raw_client, s_fit, stream.headers(req_fit_fields), true)
+    raw_send(mut raw_client, s_over, stream.headers(req_over_fields), true)
+    raw_send(mut raw_client, s_after, stream.headers(flat(get())), true)
+    settle(mut raw_client, mut bound_server, 1000000)
+    let mut got_fit = false
+    let mut got_after = false
+    for ev in bound_server.events {
+        if let Requested(id, ..) = ev {
+            assert(id != s_over)
+            if id == s_fit {
+                got_fit = true
+            }
+            if id == s_after {
+                got_after = true
+            }
+        }
+    }
+    assert(got_fit && got_after)
+    assert(cancelled_with(bound_server, s_over) == Some(wire.H3_MESSAGE_ERROR))
+    assert(received_reset(raw_client, s_over, wire.H3_MESSAGE_ERROR))
+
+    // 3. Inbound client refusal: raw server ignores SETTINGS and sends 101 B (reset with
+    //    H3_MESSAGE_ERROR) on one stream and 100 B (accepted) on the next.
+    let (mut bound_client, mut raw_server) = peers()
+    settle(mut bound_client, mut raw_server, 1)
+    connected_with_limits(mut bound_client, true, client_limits)
+    let _ = raw_control(mut raw_server)
+    let c_over = client_request(mut bound_client, get(), false)
+    let c_fit = client_get(mut bound_client)
+    settle(mut bound_client, mut raw_server, 1000000)
+    let raw_over = list_f2(f(b":status", b"200"), f(b"x-pad", list.filled(22, b'c')))
+    let raw_fit = list_f2(f(b":status", b"200"), f(b"x-pad", list.filled(21, b'c')))
+    raw_send(mut raw_server, c_over, stream.headers(flat(raw_over)), false)
+    raw_send(mut raw_server, c_fit, stream.headers(flat(raw_fit)), true)
+    settle(mut bound_client, mut raw_server, 2000000)
+    assert(cancelled_with(bound_client, c_over) == Some(wire.H3_MESSAGE_ERROR))
+    assert(received_reset(raw_server, c_over, wire.H3_MESSAGE_ERROR))
+    let mut got_client_fit = false
+    for ev in bound_client.events {
+        if let Responded(id, r) = ev {
+            assert(id != c_over)
+            if id == c_fit && r.status == 200 {
+                got_client_fit = true
+            }
+        }
+    }
+    assert(got_client_fit)
+    Ok(())
+}
