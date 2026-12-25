@@ -296,41 +296,42 @@ fn qpack_errors_close_http3_with_the_rfc_codes() -> Result[(), ()] {
 }
 
 /// Collect one QUIC packet per write batch so UDP can delay only the encoder.
-fn collect_packet(mut client: Side, now: u64, mut data: Bytes, mut packets: List[UdpTx]) {
+fn collect_packets(
+    mut side: Side,
+    to: Addr,
+    now: u64,
+    mut data: Bytes,
+    mut packets: List[UdpTx],
+) -> u64 {
     let mut buf: Bytes = list.with_capacity(38400)
     let mut tx: List[quic.Output] = list.with_capacity(33)
-    let _ = quic.poll(mut client.q, mut buf, mut tx, now)
+    let _ = quic.poll(mut side.q, mut buf, mut tx, now)
     let before = list.len(packets)
     for p in tx {
         if let Transmit(at: at, len: len, ..) = p {
-            list.push(mut packets, UdpTx(to: SERVER, at: list.len(data), len, ecn: 0, dscp: 0))
+            list.push(mut packets, UdpTx(to: to, at: list.len(data), len, ecn: 0, dscp: 0))
             list.append(mut data, list.slice(buf, at, at + len))
         }
     }
-    assert(list.len(packets) == before + 1)
-    quic.committed(mut client.q, now, 1)
+    let n = list.len(packets) - before
+    quic.committed(mut side.q, now, n)
+    n
 }
 
-fn receive_packet(mut server: Side, mut socket: UdpSocket, now: u64) waits {
+fn receive_packet(mut side: Side, from: Addr, mut socket: UdpSocket, now: u64) waits {
     let mut data: Bytes = list.with_capacity(1536)
     let mut packets: List[UdpPacket] = list.with_capacity(1)
     assert(result.unwrap(host.udp_recv(mut socket, mut data, mut packets, Never)) == 1)
     let UdpPacket(peer: peer, at: at, len: len, truncated: cut, ..) = packets[0]
-    assert(peer == CLIENT && !cut)
+    assert(peer == from && !cut)
     let mut input: List[quic.Event] = list.new()
-    quic.receive_datagram(mut server.q, mut input, now, CLIENT, 0, mut data, at, len)
-    if let Some(mut conn) = server.h {
-        result.unwrap(h3.receive(mut conn, mut server.q, input, mut server.events))
+    quic.receive_datagram(mut side.q, mut input, now, peer, 0, mut data, at, len)
+    if let Some(mut conn) = side.h {
+        result.unwrap(h3.receive(mut conn, mut side.q, input, mut side.events))
     }
 }
 
-/// RFC 9204 §§4.4–4.5. A 64-byte table holds one 34-byte entry. The encoded count
-/// wraps every four inserts. Delay each encoder packet behind two references to it,
-/// cancelling alternating siblings while both are blocked.
-@test
-fn qpack_reordered_inserts_evict_and_release_blocked_requests(
-    tasks: Tasks,
-) -> Result[(), ()] waits {
+fn reordered_udp(tasks: Tasks, delays: List[bool]) -> (Task[()], UdpSocket, UdpSocket) waits {
     let (take world, clock) = std.sim.world.new(42, 0, 0)
     let mut cfg = std.sim.udp.defaults()
     cfg.reorder = 500000
@@ -338,9 +339,15 @@ fn qpack_reordered_inserts_evict_and_release_blocked_requests(
     // First draw chooses the ephemeral port, then one draw per datagram.
     let mut draws: List[u64] = list.new()
     list.push(mut draws, 0)
-    for _ in 0u64 .. 8 {
-        list.push(mut draws, 0)
-        list.push(mut draws, 0xffffffffffffffff)
+    for delay in delays {
+        list.push(
+            mut draws,
+            if delay {
+                0
+            } else {
+                0xffffffffffffffff
+            },
+        )
     }
     let mut streams: List[List[u64]] = list.new()
     list.push(mut streams, take draws)
@@ -351,7 +358,7 @@ fn qpack_reordered_inserts_evict_and_release_blocked_requests(
         take provider,
     ) = std.sim.udp.start(tasks, cfg, take plan, take world, clock, list.new(), 65536)
     let opts = UdpOptions(
-        slots: 2,
+        slots: 4,
         slot_bytes: 1536,
         recv_bytes: 0,
         send_bytes: 0,
@@ -360,6 +367,22 @@ fn qpack_reordered_inserts_evict_and_release_blocked_requests(
     )
     let (take outgoing, _) = result.unwrap(host.udp_bind(net, CLIENT, opts))
     let (take incoming, _) = result.unwrap(host.udp_bind(net, SERVER, opts))
+    (take provider, take outgoing, take incoming)
+}
+
+/// RFC 9204 §§4.4–4.5. A 64-byte table holds one 34-byte entry. The encoded count
+/// wraps every four inserts. Delay each encoder packet behind two references to it,
+/// cancelling alternating siblings while both are blocked.
+@test
+fn qpack_reordered_inserts_evict_and_release_blocked_requests(
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut delays: List[bool] = list.new()
+    for _ in 0u64 .. 8 {
+        list.push(mut delays, true)
+        list.push(mut delays, false)
+    }
+    let (take provider, take outgoing, take incoming) = reordered_udp(tasks, delays)
     let mut tx = take outgoing
     let mut rx = take incoming
     let (c0, s0) = peers_with_streams(16)
@@ -384,7 +407,7 @@ fn qpack_reordered_inserts_evict_and_release_blocked_requests(
         let mut insert = b"\x41x\x01"
         list.push(mut insert, value)
         raw_send(mut client, encoder, insert, false)
-        collect_packet(mut client, now, mut data, mut packets)
+        assert(collect_packets(mut client, SERVER, now, mut data, mut packets) == 1)
         let mut section = b"\x00\x80\xd1\xd7\x50\x0cexample.test\xc1\x10"
         section[0] = int.narrow((i + 1) % 4 + 1)
         let head = wire.frame(wire.FRAME_HEADERS, section)
@@ -392,9 +415,9 @@ fn qpack_reordered_inserts_evict_and_release_blocked_requests(
         let second = open_raw(mut client, true)
         raw_send(mut client, first, head, true)
         raw_send(mut client, second, head, true)
-        collect_packet(mut client, now, mut data, mut packets)
+        assert(collect_packets(mut client, SERVER, now, mut data, mut packets) == 1)
         assert(result.unwrap(host.udp_send(mut tx, data, packets, Never)) == 2)
-        receive_packet(mut server, mut rx, now)
+        receive_packet(mut server, CLIENT, mut rx, now)
         assert(list.len(server.events) == 0)
         let cancel = if i % 2 == 0 {
             first
@@ -411,7 +434,7 @@ fn qpack_reordered_inserts_evict_and_release_blocked_requests(
             result.unwrap(h3.reset_stream(mut conn, mut server.q, cancel, 0x10c))
         }
         check_blocked(server, Some((keep, i + 1)))
-        receive_packet(mut server, mut rx, now + 1000000)
+        receive_packet(mut server, CLIENT, mut rx, now + 1000000)
         check_blocked(server, None)
         if let Some(conn) = server.h {
             assert(h3.decoder_usage(conn) == (34, i + 1, 0))
@@ -439,5 +462,199 @@ fn qpack_reordered_inserts_evict_and_release_blocked_requests(
         assert(feedback == expected)
     }
     let _ = task.cancel_join(take provider)
+    Ok(())
+}
+
+fn consume_shutdown_response(
+    mut client: Side,
+    id: quic.StreamId,
+    fields: List[Field],
+    body: Bytes,
+) {
+    let Responded(s, head) = list.remove(mut client.events, 0) else {
+        fail("missing accepted response")
+    }
+    assert(s == id && head.status == 200 && listed(head.fields, 1) == fields)
+    let Body(stream, available) = list.remove(mut client.events, 0) else {
+        fail("missing accepted body")
+    }
+    assert(stream == id && available == list.len(body))
+    let mut received: Bytes = list.with_capacity(128)
+    assert(read_body(mut client, id, mut received) == list.len(body))
+    assert(received == body)
+    let Some(Finished(done)) = list.pop(mut client.events) else {
+        fail("missing response FIN")
+    }
+    assert(done == id)
+}
+
+/// RFC 9114 §§4.1.1 and 5.2. Race each GOAWAY against response delivery, and
+/// the final cutoff against explicit rejection of two in-flight POSTs.
+@test
+fn client_shutdown_drains_blocked_responses_and_identifies_unprocessed_requests(
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    for late_control in [false, true] {
+        let mut delays: List[bool] = list.new()
+        // Accepted requests, first GOAWAY, fast reply, late requests, final
+        // GOAWAY, resets, encoder prefix, referenced HEADERS and DATA.
+        for delay in [false, late_control, false, false, late_control, false, true, false] {
+            list.push(mut delays, delay)
+        }
+        let (take provider, take outgoing, take incoming) = reordered_udp(tasks, delays)
+        let mut c = take outgoing
+        let mut s = take incoming
+        let (c0, s0) = peers()
+        let mut client = take c0
+        let mut server = take s0
+        settle(mut client, mut server, 1)
+        connected(mut client, true)
+        connected(mut server, false)
+        settle(mut client, mut server, 1000000)
+        let mut post = get()
+        post[0] = f(b":method", b"POST")
+        let first = client_request(mut client, post, true)
+        let second = client_get(mut client)
+        let (fast, blocked) = if late_control {
+            (first, second)
+        } else {
+            (second, first)
+        }
+        let mut data: Bytes = list.new()
+        let mut packets: List[UdpTx] = list.new()
+        assert(collect_packets(mut client, SERVER, 2000000, mut data, mut packets) == 1)
+        assert(result.unwrap(host.udp_send(mut c, data, packets, Never)) == 1)
+        receive_packet(mut server, CLIENT, mut s, 2000000)
+        assert(list.len(server.events) == 2)
+        for event in server.events {
+            let Requested(id, req, true) = event else {
+                fail("unexpected request event")
+            }
+            assert(id == first || id == second)
+            assert(
+                asked(req).method
+                    == if id == first {
+                        b"POST"
+                    } else {
+                        b"GET"
+                    },
+            )
+        }
+        list.clear(mut data)
+        list.clear(mut packets)
+        if let Some(mut conn) = server.h {
+            result.unwrap(h3.begin_shutdown(mut conn, mut server.q))
+        }
+        assert(collect_packets(mut server, CLIENT, 3000000, mut data, mut packets) == 1)
+        let fast_bytes = b"fast\x00response"
+        answer(mut server, fast, 200, list.new(), false)
+        send_body(mut server, fast, quic.payload_whole(shared.new(clone(fast_bytes))), true)
+        release_slot(mut server, fast)
+        assert(collect_packets(mut server, CLIENT, 3000000, mut data, mut packets) == 1)
+
+        let at = client_request(mut client, post, false)
+        let above = client_request(mut client, post, false)
+        assert(at == StreamId(8) && above == StreamId(12))
+        let mut late: Bytes = list.new()
+        let mut requests: List[UdpTx] = list.new()
+        assert(collect_packets(mut client, SERVER, 3000000, mut late, mut requests) == 1)
+        assert(result.unwrap(host.udp_send(mut s, data, packets, Never)) == 2)
+        receive_packet(mut client, SERVER, mut c, 3000000)
+        receive_packet(mut client, SERVER, mut c, 4000000)
+        let Goaway(initial) = list.remove(
+            mut client.events,
+            if late_control {
+                2
+            } else {
+                0
+            },
+        ) else {
+            fail("first GOAWAY missing or out of order")
+        }
+        assert(initial == 0x3ffffffffffffffc && list.len(client.events) == 2)
+        if let Some(mut conn) = client.h {
+            assert(h3.active_exchanges(conn) == 4)
+            match h3.request(mut conn, mut client.q, flat(get()), true) {
+                Error(State) => (),
+                _ => fail("opened a new request after GOAWAY"),
+            }
+        }
+        assert(pump(mut client, mut server, CLIENT, 4000000) > 0)
+        if let Some(mut conn) = server.h {
+            assert(h3.goaway_acknowledged(conn, server.q))
+            result.unwrap(h3.finish_shutdown(mut conn, mut server.q))
+        }
+        list.clear(mut data)
+        list.clear(mut packets)
+        assert(collect_packets(mut server, CLIENT, 5000000, mut data, mut packets) == 1)
+        assert(result.unwrap(host.udp_send(mut c, late, requests, Never)) == 1)
+        receive_packet(mut server, CLIENT, mut s, 5000000)
+        assert(collect_packets(mut server, CLIENT, 5000000, mut data, mut packets) == 1)
+
+        // The literal insert spans the 1200-byte MTU. Hold its first packet.
+        let fields = list_f1(f(b"x-long", list.filled(1500, b'~')))
+        let slow_bytes = b"blocked\xffresponse"
+        if let Some(mut conn) = server.h {
+            result
+                .unwrap(h3.finish_with(
+                mut conn,
+                mut server.q,
+                blocked,
+                200,
+                flat(fields),
+                slow_bytes,
+            ))
+        }
+        release_slot(mut server, blocked)
+        assert(collect_packets(mut server, CLIENT, 5000000, mut data, mut packets) == 2)
+        assert(result.unwrap(host.udp_send(mut s, data, packets, Never)) == 4)
+        receive_packet(mut client, SERVER, mut c, 5000000)
+        assert(
+            list.len(client.events)
+                == if late_control {
+                    4
+                } else {
+                    5
+                },
+        )
+        receive_packet(mut client, SERVER, mut c, 5000000)
+        if late_control {
+            check_blocked(client, Some((blocked, 1)))
+        }
+        receive_packet(mut client, SERVER, mut c, 6000000)
+        check_blocked(client, Some((blocked, 1)))
+        if let Some(conn) = client.h {
+            assert(h3.active_exchanges(conn) == 2)
+            assert(h3.has_exchange(conn, fast) && h3.has_exchange(conn, blocked))
+            assert(!h3.has_exchange(conn, at) && !h3.has_exchange(conn, above))
+        }
+        consume_shutdown_response(mut client, fast, list.new(), fast_bytes)
+        let Goaway(cutoff) = list.remove(
+            mut client.events,
+            if late_control {
+                2
+            } else {
+                0
+            },
+        ) else {
+            fail("final GOAWAY missing or out of order")
+        }
+        assert(cutoff == 8 && list.len(client.events) == 2)
+        for id in [at, above] {
+            assert(cancelled_with(client, id) == Some(0x10b))
+        }
+        list.clear(mut client.events)
+        receive_packet(mut client, SERVER, mut c, 6000000)
+        check_blocked(client, None)
+        consume_shutdown_response(mut client, blocked, fields, slow_bytes)
+        settle(mut client, mut server, 7000000)
+        settle(mut client, mut server, 50000000)
+        if !late_control {
+            assert(received_reset(server, at, 0x10c) && received_reset(server, above, 0x10c))
+        }
+        assert(list.is_empty(client.events) && list.len(server.events) == 2)
+        assert(drained(client) && drained(server))
+        let _ = task.cancel_join(take provider)
+    }
     Ok(())
 }

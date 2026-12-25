@@ -55,6 +55,11 @@ is true, call `h3.finish_shutdown` to send the final request cutoff. Use `h3.qui
 exchanges have drained. If a response fails partway through, call
 `h3.reset_stream` to discard queued response bytes and reset the stream.
 
+On the client, the first `Goaway` stops new requests. Keep driving the endpoint
+and reading responses below the cutoff, including those waiting for QPACK.
+`Cancelled(id, H3_REQUEST_REJECTED)` identifies an unprocessed request that
+the caller can retry on another connection. The endpoint never retries it.
+
 Call `h3.set_default_priority` when applying a route's priority. It preserves
 any PRIORITY_UPDATE the client sent, including one received before its request
 headers. Read the effective priority with `h3.stream_priority`.

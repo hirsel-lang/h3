@@ -1139,7 +1139,14 @@ fn cancel_exchange(
 fn reset_exchange(mut h: Connection, mut e: quic.Endpoint, k: u64, code: u64) -> Result[(), u64] {
     let id = h.exchanges[k].id
     clear_exchange(mut h, k)
-    stream.refuse(mut e, h.handle, id, code)
+    // RFC 9114 §4.1.1: GOAWAY proves rejection to the caller, but only the
+    // server can initiate a stream cancellation with H3_REQUEST_REJECTED.
+    let abort = if h.client && code == wire.H3_REQUEST_REJECTED {
+        wire.H3_REQUEST_CANCELLED
+    } else {
+        code
+    }
+    stream.refuse(mut e, h.handle, id, abort)
     cancel_qpack(mut h, mut e, id)
 }
 

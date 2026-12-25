@@ -44,6 +44,7 @@ jobs:
         hirsel.ai/h3@6/laws/blocked_sections_remain_observable_and_can_be_reset
         hirsel.ai/h3@6/laws/body_above_the_queue_limit_finishes_beside_steady_responses
         hirsel.ai/h3@6/laws/body_is_reported_only_when_there_is_more_to_read
+        hirsel.ai/h3@6/laws/client_shutdown_drains_blocked_responses_and_identifies_unprocessed_requests
         hirsel.ai/h3@6/laws/decoder_stays_within_advertised_bounds
         hirsel.ai/h3@6/laws/dynamic_qpack_halves_168_module_header_bytes
         hirsel.ai/h3@6/laws/early_answer_keeps_the_response_and_frees_the_stream
