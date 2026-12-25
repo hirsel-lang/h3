@@ -1,0 +1,2107 @@
+fn check_req_valid(fields: List[Field]) {
+    let parsed = result.unwrap(message.request(flat(clone(fields))))
+    let a = asked(parsed)
+    let mut expected_regular: List[Field] = list.new()
+    for x in fields {
+        if list.len(x.name) > 0 && x.name[0] == b':' {
+            if x.name == b":method" {
+                assert(a.method == x.value)
+            } else if x.name == b":scheme" {
+                assert(a.scheme == Some(clone(x.value)))
+            } else if x.name == b":authority" {
+                assert(a.authority == Some(clone(x.value)))
+            } else if x.name == b":path" {
+                assert(a.path == Some(clone(x.value)))
+            } else if x.name == b":protocol" {
+                assert(a.protocol == Some(clone(x.value)))
+            }
+        } else {
+            list.push(mut expected_regular, clone(x))
+        }
+    }
+    assert(a.fields == expected_regular)
+}
+
+fn check_req_malformed(fields: List[Field], label: String) {
+    match message.request(flat(fields)) {
+        Error(Malformed) => (),
+        Error(UnsupportedConnect) => fail("expected Malformed, got UnsupportedConnect: \(label)"),
+        Ok(_) => fail("invalid request accepted: \(label)"),
+    }
+}
+
+fn check_resp_valid(fields: List[Field], expected_status: u16) {
+    let r = result.unwrap(message.response(flat(clone(fields))))
+    assert(r.status == expected_status)
+    assert(listed(r.fields, 0) == fields)
+}
+
+fn check_resp_malformed(fields: List[Field], label: String) {
+    match message.response(flat(fields)) {
+        Error(Malformed) => (),
+        _ => fail("invalid response accepted: \(label)"),
+    }
+}
+
+fn check_trailers_malformed(fields: List[Field], label: String) {
+    match message.trailers(flat(fields)) {
+        Error(Malformed) => (),
+        _ => fail("invalid trailers accepted: \(label)"),
+    }
+}
+
+fn with_field(base: List[Field], name: Bytes, value: Bytes) -> List[Field] {
+    let mut out = clone(base)
+    list.push(mut out, f(name, value))
+    take out
+}
+
+fn plain_connect(authority: Bytes) -> List[Field] {
+    list_f2(f(b":method", b"CONNECT"), f(b":authority", authority))
+}
+
+fn send_raw_request_and_check(
+    mut client: Side,
+    mut server: Side,
+    fields: List[Field],
+    valid: bool,
+    mut now: u64,
+    label: String,
+) {
+    let c = option.unwrap(client.handle)
+    let id = result.unwrap(quic.open(mut client.q, c, true))
+    raw_send(mut client, id, stream.headers(flat(clone(fields))), true)
+    settle(mut client, mut server, now)
+    now += 1000000
+    if valid {
+        let mut got_req = false
+        for ev in server.events {
+            if let Requested(sid, req, true) = ev {
+                if sid == id {
+                    let a = asked(req)
+                    let mut expected_regular: List[Field] = list.new()
+                    for x in fields {
+                        if list.len(x.name) == 0 || x.name[0] != b':' {
+                            list.push(mut expected_regular, clone(x))
+                        }
+                    }
+                    assert(a.fields == expected_regular)
+                    got_req = true
+                }
+            }
+        }
+        if !got_req {
+            fail("valid request rejected on wire: \(label)")
+        }
+        assert(!received_reset(client, id, wire.H3_MESSAGE_ERROR))
+        answer(mut server, id, 200, list.new(), true)
+        release_slot(mut server, id)
+        settle(mut client, mut server, now)
+        now += 1000000
+    } else {
+        let mut got_cancel = false
+        for ev in server.events {
+            match ev {
+                Requested(sid, ..) if sid == id => {
+                    fail("invalid request dispatched on wire: \(label)")
+                },
+                Cancelled(sid, code) if sid == id => {
+                    if code != wire.H3_MESSAGE_ERROR {
+                        fail("expected H3_MESSAGE_ERROR for \(label), got \(code)")
+                    }
+                    got_cancel = true
+                },
+                _ => (),
+            }
+        }
+        if !got_cancel {
+            fail("missing Cancelled(H3_MESSAGE_ERROR) for \(label)")
+        }
+        if !received_reset(client, id, wire.H3_MESSAGE_ERROR) {
+            fail("client did not receive Reset(H3_MESSAGE_ERROR) for \(label)")
+        }
+    }
+    list.clear(mut server.events)
+}
+
+fn make_padded(lead: Bytes, body_len: u64, trail: Bytes) -> Bytes {
+    let mut out: Bytes = list.with_capacity(list.len(lead) + body_len + list.len(trail))
+    list.append(mut out, lead)
+    for _ in 0u64 .. body_len {
+        list.push(mut out, b'v')
+    }
+    list.append(mut out, trail)
+    take out
+}
+
+/// RFC 9114 §4.1–§4.4 & §10.3 request-smuggling and header validation oracle: exhaustive
+/// plus deterministic-PRNG checks over pseudo-headers, casing, control/OWS bytes,
+/// connection-specific headers, TE, CONNECT/Extended CONNECT, Content-Length, responses,
+/// and trailers, both on `message` and end-to-end over HTTP/3 streams.
+@test
+fn rfc_9114_header_smuggling_and_validation_oracle() -> Result[(), ()] {
+    for method in [b"GET", b"POST", b"HEAD", b"PUT", b"DELETE", b"PATCH", b"OPTIONS", b"CUSTOM-1"] {
+        let mut req = get()
+        req[0] = f(b":method", method)
+        check_req_valid(req)
+    }
+    for scheme in [b"http", b"https", b"HTTP", b"HTTPS", b"coap+tcp", b"x-custom.1"] {
+        let mut req = get()
+        req[1] = f(b":scheme", scheme)
+        check_req_valid(req)
+    }
+    for auth in [b"example.test", b"example.test:8443", b"[::1]:443", b"127.0.0.1:8080", b"[::1]"] {
+        let mut req = get()
+        req[2] = f(b":authority", auth)
+        check_req_valid(req)
+    }
+    let mut opt_star = get()
+    opt_star[0] = f(b":method", b"OPTIONS")
+    opt_star[3] = f(b":path", b"*")
+    check_req_valid(opt_star)
+    check_req_valid(with_field(get(), b"te", b"trailers"))
+    check_req_valid(with_field(get(), b"x-empty", b""))
+    check_req_valid(with_field(get(), b"x-interior-ows", b"a b\tc"))
+    check_req_valid(with_field(get(), b"x-obs-text", b"a\x80\xffb"))
+    check_req_valid(with_field(get(), b"content-length", b"0"))
+    check_req_valid(with_field(get(), b"content-length", b"18446744073709551615"))
+    check_req_valid(with_field(with_field(get(), b"content-length", b"4"), b"content-length", b"4"))
+    check_req_valid(with_field(get(), b"content-length", b"4, 4"))
+    check_req_valid(with_field(get(), b"content-length", b"4 , 4"))
+    check_req_valid(with_field(get(), b"host", b"EXAMPLE.test"))
+    for target in [b"example.com:443", b"[::1]:443", b"192.0.2.1:80", b"example.com:65535"] {
+        check_req_valid(plain_connect(target))
+        check_req_valid(with_field(plain_connect(target), b"host", target))
+    }
+    check_req_valid(connect_fields(b"webtransport", b"/wt"))
+    check_req_valid(connect_fields(b"webtransport-h3", b"/wt"))
+
+    for drop_idx in 0u64 .. 4 {
+        let mut req = get()
+        let _ = list.remove(mut req, drop_idx)
+        check_req_malformed(req, "missing pseudo \(drop_idx)")
+    }
+    for dup in [
+        f(b":method", b"GET"),
+        f(b":scheme", b"https"),
+        f(b":authority", b"example.test"),
+        f(b":path", b"/"),
+    ] {
+        let mut req = get()
+        list.push(mut req, clone(dup))
+        check_req_malformed(req, "duplicate pseudo")
+    }
+    let mut dup_proto = connect_fields(b"webtransport", b"/wt")
+    list.push(mut dup_proto, f(b":protocol", b"webtransport"))
+    check_req_malformed(dup_proto, "duplicate :protocol")
+    for bad_pseudo in [
+        f(b":status", b"200"),
+        f(b":unknown", b"1"),
+        f(b":", b"1"),
+        f(b":ver", b"3"),
+    ] {
+        let mut req = get()
+        list.push(mut req, clone(bad_pseudo))
+        check_req_malformed(req, "unknown pseudo")
+    }
+    for split in 0u64 .. 4 {
+        let base = get()
+        let mut req: List[Field] = list.new()
+        for i in 0u64 .. 4 {
+            if i == split {
+                list.push(mut req, f(b"x-regular", b"1"))
+            }
+            list.push(mut req, clone(base[i]))
+        }
+        check_req_malformed(req, "pseudo after regular at \(split)")
+    }
+    for idx in 0u64 .. 4 {
+        let mut req = get()
+        req[idx].value = b""
+        check_req_malformed(req, "empty pseudo value \(idx)")
+    }
+    let mut empty_proto = connect_fields(b"webtransport", b"/wt")
+    empty_proto[1].value = b""
+    check_req_malformed(empty_proto, "empty :protocol")
+
+    for upper_pseudo in [b":Method", b":METHOD", b":Scheme", b":Authority", b":Path"] {
+        let mut req = get()
+        req[0] = f(upper_pseudo, b"GET")
+        check_req_malformed(req, "uppercase pseudo")
+    }
+    for c in 0u64 .. 26 {
+        let ch: u8 = b'A' + int.narrow(c)
+        let mut n1: Bytes = b"x-"
+        list.push(mut n1, ch)
+        check_req_malformed(with_field(get(), n1, b"v"), "uppercase regular end")
+        let mut n2: Bytes = list.new()
+        list.push(mut n2, ch)
+        list.append(mut n2, b"-header-long-name")
+        check_req_malformed(with_field(get(), n2, b"v"), "uppercase regular start")
+    }
+
+    for bad_byte in [0x00u8, 0x0au8, 0x0du8, 0x0bu8, 0x0cu8, 0x1fu8, 0x7fu8] {
+        let mut val: Bytes = b"abc"
+        list.push(mut val, bad_byte)
+        list.append(mut val, b"def")
+        check_req_malformed(with_field(get(), b"x-ctrl", val), "control byte in value")
+        let mut nm: Bytes = b"x-"
+        list.push(mut nm, bad_byte)
+        check_req_malformed(with_field(get(), nm, b"ok"), "control byte in name")
+    }
+    for bad_name in [b"", b"x:y", b"x y", b"x\ty"] {
+        check_req_malformed(with_field(get(), bad_name, b"v"), "bad field name request")
+        check_resp_malformed(
+            list_f2(f(b":status", b"200"), f(bad_name, b"v")),
+            "bad field name resp",
+        )
+        check_trailers_malformed(list_f1(f(bad_name, b"v")), "bad field name trailer")
+    }
+    for (
+        pidx,
+        pval,
+    ) in [(0u64, b" GET"), (0u64, b"GET "), (2u64, b" example.test"), (3u64, b"/ ")] {
+        let mut req = get()
+        req[pidx].value = clone(pval)
+        check_req_malformed(req, "ows in pseudo value")
+    }
+    for body_len in [0u64, 1u64, 3u64, 4u64, 7u64, 8u64, 15u64, 16u64, 31u64, 32u64, 33u64, 48u64] {
+        for (
+            lead,
+            trail,
+        ) in [
+            (b" ", b""),
+            (b"", b" "),
+            (b" ", b" "),
+            (b"\t", b""),
+            (b"", b"\t"),
+            (b"\t", b"\t"),
+            (b" \t", b""),
+            (b"", b"\t "),
+        ] {
+            let v = make_padded(lead, body_len, trail)
+            check_req_malformed(with_field(get(), b"x-ows", clone(v)), "ows in request")
+            check_resp_malformed(list_f2(f(b":status", b"200"), f(b"x-ows", clone(v))), "ows resp")
+            check_trailers_malformed(list_f1(f(b"x-ows", v)), "ows trailer")
+        }
+    }
+
+    for name in [
+        b"connection",
+        b"keep-alive",
+        b"proxy-connection",
+        b"transfer-encoding",
+        b"upgrade",
+    ] {
+        for val in [b"", b"close", b"keep-alive", b"chunked", b"h2c", b"trailers"] {
+            check_req_malformed(with_field(get(), name, val), "conn-specific request")
+            check_resp_malformed(list_f2(f(b":status", b"200"), f(name, val)), "conn-specific resp")
+            check_trailers_malformed(list_f1(f(name, val)), "conn-specific trailer")
+        }
+    }
+    for bad_te in [
+        b"",
+        b"gzip",
+        b"deflate",
+        b"Trailers",
+        b"TRAILERS",
+        b"trailers, deflate",
+        b"gzip, trailers",
+        b" trailers",
+        b"trailers ",
+        b"\ttrailers",
+        b"trailers\t",
+        b"trailer",
+        b"trailers2",
+    ] {
+        check_req_malformed(with_field(get(), b"te", bad_te), "bad te request")
+        check_resp_malformed(list_f2(f(b":status", b"200"), f(b"te", bad_te)), "bad te resp")
+        check_trailers_malformed(list_f1(f(b"te", bad_te)), "bad te trailer")
+    }
+
+    check_req_malformed(list_f1(f(b":method", b"CONNECT")), "CONNECT without authority")
+    for bad_target in [
+        b"example.com",
+        b"[::1]",
+        b"example.com:",
+        b"[::1]:",
+        b"example.com:abc",
+        b"example.com:65536",
+        b"example.com:99999",
+        b"user@example.com:443",
+        b":443",
+    ] {
+        check_req_malformed(plain_connect(bad_target), "plain CONNECT invalid authority")
+    }
+    check_req_malformed(
+        list_f3(
+            f(b":method", b"CONNECT"),
+            f(b":authority", b"example.com:443"),
+            f(b":scheme", b"https"),
+        ),
+        "plain CONNECT with :scheme",
+    )
+    check_req_malformed(
+        list_f3(f(b":method", b"CONNECT"), f(b":authority", b"example.com:443"), f(b":path", b"/")),
+        "plain CONNECT with :path",
+    )
+    check_req_malformed(
+        with_field(plain_connect(b"example.com:443"), b"host", b"other.com:443"),
+        "plain CONNECT mismatched host",
+    )
+    let mut get_proto = get()
+    list.push(mut get_proto, f(b":protocol", b"webtransport"))
+    check_req_malformed(get_proto, ":protocol on GET")
+    for drop_idx in [2u64, 3u64, 4u64] {
+        let mut ext = connect_fields(b"webtransport", b"/wt")
+        let _ = list.remove(mut ext, drop_idx)
+        check_req_malformed(ext, "extended CONNECT missing required pseudo")
+    }
+    if let Error(
+        UnsupportedConnect,
+    ) = message.request(flat(connect_fields(b"websocket", b"/ws"))) {} else {
+        fail("unsupported :protocol must yield UnsupportedConnect")
+    }
+
+    for bad_cl in [
+        b"",
+        b" ",
+        b"\t",
+        b"+4",
+        b"-4",
+        b"4a",
+        b"a4",
+        b"0x4",
+        b"4,",
+        b",4",
+        b"4,,4",
+        b"4 4",
+        b"4, 5",
+        b"0, 1",
+        b"4, 4, 5",
+        b" 4",
+        b"4 ",
+        b"\t4",
+        b"4\t",
+        b"18446744073709551616",
+        b"99999999999999999999",
+    ] {
+        if let Error(
+            Malformed,
+        ) = message.content_length(flat(list_f1(f(b"content-length", bad_cl)))) {} else {
+            fail("bad content_length accepted directly")
+        }
+        check_req_malformed(with_field(get(), b"content-length", bad_cl), "bad CL request")
+        check_resp_malformed(
+            list_f2(f(b":status", b"200"), f(b"content-length", bad_cl)),
+            "bad CL response",
+        )
+    }
+    check_req_malformed(
+        with_field(with_field(get(), b"content-length", b"4"), b"content-length", b"5"),
+        "conflicting CL request",
+    )
+    check_resp_malformed(
+        list_f3(f(b":status", b"200"), f(b"content-length", b"4"), f(b"content-length", b"5")),
+        "conflicting CL response",
+    )
+
+    for status in [
+        (b"100", 100u16),
+        (b"102", 102u16),
+        (b"103", 103u16),
+        (b"200", 200u16),
+        (b"204", 204u16),
+        (b"304", 304u16),
+        (b"404", 404u16),
+        (b"500", 500u16),
+        (b"599", 599u16),
+    ] {
+        check_resp_valid(list_f2(f(b":status", status.0), f(b"x-ok", b"1")), status.1)
+    }
+    for bad_status in [
+        b"",
+        b"000",
+        b"099",
+        b"101",
+        b"600",
+        b"999",
+        b"20",
+        b"2000",
+        b"20a",
+        b"a00",
+        b" 200",
+        b"200 ",
+    ] {
+        check_resp_malformed(list_f1(f(b":status", bad_status)), "bad status")
+    }
+    check_resp_malformed(list_f1(f(b"x-a", b"1")), "missing :status")
+    check_resp_malformed(list_f2(f(b":status", b"200"), f(b":status", b"200")), "dup :status")
+    check_resp_malformed(list_f2(f(b"x-a", b"1"), f(b":status", b"200")), "late :status")
+    for req_pseudo in [
+        f(b":method", b"GET"),
+        f(b":scheme", b"https"),
+        f(b":authority", b"example.test"),
+        f(b":path", b"/"),
+        f(b":protocol", b"webtransport"),
+    ] {
+        check_resp_malformed(
+            list_f2(f(b":status", b"200"), clone(req_pseudo)),
+            "req pseudo in response",
+        )
+    }
+    for info in [b"100", b"102", b"103"] {
+        check_resp_malformed(
+            list_f2(f(b":status", info), f(b"content-length", b"0")),
+            "1xx with content-length",
+        )
+    }
+
+    for pseudo in [
+        f(b":method", b"GET"),
+        f(b":scheme", b"https"),
+        f(b":authority", b"example.test"),
+        f(b":path", b"/"),
+        f(b":protocol", b"webtransport"),
+        f(b":status", b"200"),
+        f(b":custom", b"x"),
+    ] {
+        check_trailers_malformed(list_f1(clone(pseudo)), "pseudo only trailer")
+        check_trailers_malformed(list_f2(f(b"x-a", b"1"), clone(pseudo)), "pseudo end trailer")
+        check_trailers_malformed(
+            list_f3(f(b"x-a", b"1"), clone(pseudo), f(b"x-b", b"2")),
+            "pseudo middle trailer",
+        )
+    }
+
+    let mut rng = 0x243f6a8885a308d3u64
+    let methods = [b"GET", b"POST", b"HEAD", b"PUT", b"DELETE", b"OPTIONS"]
+    let schemes = [b"http", b"https"]
+    let paths = [b"/", b"/api/v1/items", b"/a/b?k=v&x=1", b"/index.html"]
+    let auths = [b"example.test", b"api.example.test:8443", b"[::1]:443", b"127.0.0.1:80"]
+    let conn_names = [
+        b"connection",
+        b"keep-alive",
+        b"proxy-connection",
+        b"transfer-encoding",
+        b"upgrade",
+    ]
+    let mut valid_count = 0u64
+    let mut invalid_count = 0u64
+    for round in 0u64 .. 600 {
+        let mut req: List[Field] = list.with_capacity(8)
+        let m = methods[next_word(mut rng) % 6]
+        let s = schemes[next_word(mut rng) % 2]
+        let a = auths[next_word(mut rng) % 4]
+        let p = paths[next_word(mut rng) % 4]
+        list.push(mut req, f(b":method", m))
+        list.push(mut req, f(b":scheme", s))
+        list.push(mut req, f(b":authority", a))
+        list.push(mut req, f(b":path", p))
+        let extra = next_word(mut rng) % 3
+        for e in 0u64 .. extra {
+            let nm = string.as_bytes("x-hdr-\(e)-\(next_word(mut rng) % 32)")
+            let vl = string.as_bytes("val-\(next_word(mut rng) % 1000)")
+            list.push(mut req, f(nm, vl))
+        }
+        let mode = next_word(mut rng) % 12
+        let mut expect_valid = false
+        if mode == 0 {
+            expect_valid = true
+            if next_word(mut rng) % 2 == 0 {
+                list.push(mut req, f(b"te", b"trailers"))
+            }
+            if next_word(mut rng) % 2 == 0 {
+                list.push(mut req, f(b"x-ows-mid", b"left right\tend"))
+            }
+        } else if mode == 1 {
+            let mut nm: Bytes = b"x-bad-name"
+            let pos = next_word(mut rng) % list.len(nm)
+            if nm[pos] >= b'a' && nm[pos] <= b'z' {
+                nm[pos] = nm[pos] - 32
+            } else {
+                nm[0] = b'X'
+            }
+            list.push(mut req, f(nm, b"ok"))
+        } else if mode == 2 {
+            let ctrls = [0x00u8, 0x0au8, 0x0du8, 0x7fu8]
+            let mut vl: Bytes = b"head"
+            list.push(mut vl, ctrls[next_word(mut rng) % 4])
+            list.append(mut vl, b"tail")
+            list.push(mut req, f(b"x-ctrl", vl))
+        } else if mode == 3 {
+            let ows = if next_word(mut rng) % 2 == 0 {
+                b' '
+            } else {
+                b'\t'
+            }
+            let mut vl: Bytes = list.new()
+            let side = next_word(mut rng) % 3
+            if side == 0 || side == 2 {
+                list.push(mut vl, ows)
+            }
+            let len = next_word(mut rng) % 40
+            for _ in 0u64 .. len {
+                list.push(mut vl, b'a')
+            }
+            if side == 1 || side == 2 {
+                list.push(mut vl, ows)
+            }
+            list.push(mut req, f(b"x-ows", vl))
+        } else if mode == 4 {
+            let cname = conn_names[next_word(mut rng) % 5]
+            list.push(mut req, f(cname, b"close"))
+        } else if mode == 5 {
+            let bad_tes = [b"gzip", b"Trailers", b"trailers, gzip", b" trailers", b""]
+            list.push(mut req, f(b"te", bad_tes[next_word(mut rng) % 5]))
+        } else if mode == 6 {
+            let which = next_word(mut rng) % 4
+            let dup = clone(req[which])
+            list.push(mut req, take dup)
+        } else if mode == 7 {
+            let which = next_word(mut rng) % 4
+            let _ = list.remove(mut req, which)
+        } else if mode == 8 {
+            let mut reordered: List[Field] = list.new()
+            list.push(mut reordered, f(b"x-first", b"1"))
+            for x in req {
+                list.push(mut reordered, clone(x))
+            }
+            req = take reordered
+        } else if mode == 9 {
+            if next_word(mut rng) % 2 == 0 {
+                list.push(mut req, f(b"content-length", b"7"))
+                list.push(mut req, f(b"content-length", b"8"))
+            } else {
+                let bad_cls = [b"+7", b"7, 8", b"7a", b" 7", b"18446744073709551616"]
+                list.push(mut req, f(b"content-length", bad_cls[next_word(mut rng) % 5]))
+            }
+        } else if mode == 10 {
+            let sub = next_word(mut rng) % 3
+            if sub == 0 {
+                req = plain_connect(b"example.test")
+            } else if sub == 1 {
+                req = with_field(plain_connect(b"example.test:443"), b":scheme", b"https")
+            } else {
+                req = with_field(plain_connect(b"example.test:443"), b":path", b"/")
+            }
+        } else {
+            if next_word(mut rng) % 2 == 0 {
+                list.push(mut req, f(b"host", b"evil.test"))
+            } else {
+                req[3] = f(b":path", b"http://evil.test/")
+            }
+        }
+        if expect_valid {
+            check_req_valid(req)
+            valid_count += 1
+        } else {
+            check_req_malformed(req, "fuzz round \(round) mode \(mode)")
+            invalid_count += 1
+        }
+    }
+    assert(valid_count > 20 && invalid_count > 400)
+
+    let (mut client, mut server) = peers_with_streams(64)
+    settle(mut client, mut server, 1)
+    let mut srv_limits = h3.defaults()
+    srv_limits.enable_connect_protocol = true
+    connected_with_limits(mut server, false, srv_limits)
+    let _ = raw_control(mut client)
+    let mut now = 1000000u64
+    settle(mut client, mut server, now)
+    now += 1000000
+
+    let wire_cases: List[
+        (List[Field], bool, String),
+    ] = [
+        (get(), true, "valid get"),
+        (plain_connect(b"example.com:443"), true, "valid plain CONNECT"),
+        (plain_connect(b"example.com"), false, "CONNECT missing port"),
+        (connect_fields(b"webtransport", b"/wt"), true, "valid extended CONNECT"),
+        (connect_fields(b"websocket", b"/ws"), false, "unsupported extended CONNECT"),
+        (with_field(get(), b"x-ows", b" leading"), false, "leading SP OWS"),
+        (with_field(get(), b"x-ows", b"trailing "), false, "trailing SP OWS"),
+        (with_field(get(), b"x-ows", b"\tleading"), false, "leading HTAB OWS"),
+        (with_field(get(), b"x-ows", b"trailing\t"), false, "trailing HTAB OWS"),
+        (with_field(get(), b"x-ows", b"mid \t ok"), true, "interior OWS valid"),
+        (with_field(get(), b"x-nul", b"a\x00b"), false, "NUL in value"),
+        (with_field(get(), b"x-cr", b"a\rb"), false, "CR in value"),
+        (with_field(get(), b"x-lf", b"a\nb"), false, "LF in value"),
+        (with_field(get(), b"X-Upper", b"1"), false, "uppercase header name"),
+        (with_field(get(), b"connection", b"close"), false, "connection header"),
+        (with_field(get(), b"keep-alive", b"timeout=5"), false, "keep-alive header"),
+        (with_field(get(), b"proxy-connection", b"keep-alive"), false, "proxy-connection header"),
+        (with_field(get(), b"transfer-encoding", b"chunked"), false, "transfer-encoding header"),
+        (with_field(get(), b"upgrade", b"h2c"), false, "upgrade header"),
+        (with_field(get(), b"te", b"trailers"), true, "te trailers valid"),
+        (with_field(get(), b"te", b"Trailers"), false, "te uppercase invalid"),
+        (with_field(get(), b"te", b"gzip"), false, "te gzip invalid"),
+        (
+            with_field(with_field(get(), b"content-length", b"0"), b"content-length", b"1"),
+            false,
+            "conflicting content-length",
+        ),
+        (with_field(get(), b"content-length", b"0, 0"), true, "duplicate equal content-length"),
+        (list_f2(f(b"x-early", b"1"), f(b":method", b"GET")), false, "out-of-order pseudo"),
+        (with_field(get(), b":status", b"200"), false, ":status in request"),
+        (get(), true, "valid get after all rejections"),
+    ]
+    for (fields, valid, label) in wire_cases {
+        send_raw_request_and_check(mut client, mut server, fields, valid, mut now, label)
+    }
+
+    let c = option.unwrap(client.handle)
+    let t_bad = result.unwrap(quic.open(mut client.q, c, true))
+    let mut bad_trailer_wire = stream.headers(flat(get()))
+    list.append(mut bad_trailer_wire, stream.headers(flat(list_f1(f(b":path", b"/")))))
+    raw_send(mut client, t_bad, bad_trailer_wire, true)
+    settle(mut client, mut server, now)
+    now += 1000000
+    assert(cancelled_with(server, t_bad) == Some(wire.H3_MESSAGE_ERROR))
+    assert(received_reset(client, t_bad, wire.H3_MESSAGE_ERROR))
+    release_slot(mut server, t_bad)
+    list.clear(mut server.events)
+
+    let t_good = result.unwrap(quic.open(mut client.q, c, true))
+    let mut good_trailer_wire = stream.headers(flat(get()))
+    list.append(mut good_trailer_wire, stream.headers(flat(list_f1(f(b"x-digest", b"sha256=ok")))))
+    raw_send(mut client, t_good, good_trailer_wire, true)
+    settle(mut client, mut server, now)
+    now += 1000000
+    let mut saw_good_trailer = false
+    for ev in server.events {
+        if let Trailers(sid, tf) = ev {
+            if sid == t_good && listed(tf, 0) == list_f1(f(b"x-digest", b"sha256=ok")) {
+                saw_good_trailer = true
+            }
+        }
+    }
+    assert(saw_good_trailer)
+    release_slot(mut server, t_good)
+
+    let (mut h3_client, mut raw_server) = peers_with_streams(16)
+    settle(mut h3_client, mut raw_server, 1)
+    connected(mut h3_client, true)
+    let _ = raw_control(mut raw_server)
+    let mut rnow = 1000000u64
+    settle(mut h3_client, mut raw_server, rnow)
+    rnow += 1000000
+    for bad_resp in [
+        list_f2(f(b":status", b"103"), f(b"content-length", b"0")),
+        list_f2(f(b":status", b"200"), f(b"x-ows", b" bad")),
+        list_f2(f(b":status", b"200"), f(b"te", b"Trailers")),
+        list_f2(f(b":status", b"200"), f(b"content-length", b"1, 2")),
+        list_f2(f(b":status", b"101"), f(b"x-a", b"1")),
+    ] {
+        let sid = client_request(mut h3_client, get(), false)
+        settle(mut h3_client, mut raw_server, rnow)
+        rnow += 1000000
+        raw_send(mut raw_server, sid, stream.headers(flat(bad_resp)), false)
+        settle(mut h3_client, mut raw_server, rnow)
+        rnow += 1000000
+        assert(cancelled_with(h3_client, sid) == Some(wire.H3_MESSAGE_ERROR))
+        assert(received_reset(raw_server, sid, wire.H3_MESSAGE_ERROR))
+        list.clear(mut h3_client.events)
+    }
+    let (mut oc, mut os) = peers()
+    settle(mut oc, mut os, 1)
+    connected(mut oc, true)
+    connected(mut os, false)
+    let oid = client_get(mut oc)
+    settle(mut oc, mut os, 1000000)
+    if let Some(mut conn) = os.h {
+        for (
+            st,
+            bad_f,
+        ) in [
+            (103u16, list_f1(f(b"content-length", b"0"))),
+            (200u16, list_f1(f(b"content-length", b"4, 5"))),
+            (200u16, list_f1(f(b"x-ows", b" lead"))),
+        ] {
+            if let Error(
+                Message,
+            ) = h3.respond(mut conn, mut os.q, oid, st, flat(bad_f), false) {} else {
+                fail("outbound respond accepted invalid fields")
+            }
+        }
+    }
+    Ok(())
+}
+
+fn push_non_minimal_varint(n: u64, width: u64, mut out: Bytes) {
+    if width == 1 {
+        list.push(mut out, int.narrow(n))
+    } else if width == 2 {
+        list.push(mut out, int.narrow(0x40 | ((n >> 8) & 0x3f)))
+        list.push(mut out, int.narrow(n & 0xff))
+    } else if width == 4 {
+        list.push(mut out, int.narrow(0x80 | ((n >> 24) & 0x3f)))
+        list.push(mut out, int.narrow((n >> 16) & 0xff))
+        list.push(mut out, int.narrow((n >> 8) & 0xff))
+        list.push(mut out, int.narrow(n & 0xff))
+    } else {
+        list.push(mut out, int.narrow(0xc0 | ((n >> 56) & 0x3f)))
+        list.push(mut out, int.narrow((n >> 48) & 0xff))
+        list.push(mut out, int.narrow((n >> 40) & 0xff))
+        list.push(mut out, int.narrow((n >> 32) & 0xff))
+        list.push(mut out, int.narrow((n >> 24) & 0xff))
+        list.push(mut out, int.narrow((n >> 16) & 0xff))
+        list.push(mut out, int.narrow((n >> 8) & 0xff))
+        list.push(mut out, int.narrow(n & 0xff))
+    }
+}
+
+fn is_rfc_h3_error(code: u64) -> bool {
+    (code >= 0x0100 && code <= 0x010e) || (code >= 0x0200 && code <= 0x0202)
+}
+
+fn send_chunked_control(
+    mut sender: Side,
+    mut receiver: Side,
+    sender_addr: Addr,
+    receiver_addr: Addr,
+    ctrl: quic.StreamId,
+    data: Bytes,
+    step: u64,
+    fin: bool,
+    mut now: u64,
+) -> Result[(), u64] {
+    let h = option.unwrap(sender.handle)
+    let len = list.len(data)
+    let mut off = 0u64
+    if len == 0 {
+        let _ = quic.write(mut sender.q, h, ctrl, b"", fin)
+        let (_, parsed) = pump_h3(mut sender, mut receiver, sender_addr, now)
+        return parsed
+    }
+    while off < len {
+        let end = order.min(off + step, len)
+        let last = end == len
+        let _ = quic.write(mut sender.q, h, ctrl, list.slice(data, off, end), fin && last)
+        let (_, parsed) = pump_h3(mut sender, mut receiver, sender_addr, now)
+        if let Error(code) = parsed {
+            let _ = pump(mut receiver, mut sender, receiver_addr, now)
+            return Error(code)
+        }
+        let _ = pump(mut receiver, mut sender, receiver_addr, now)
+        now += 100000
+        off = end
+    }
+    Ok(())
+}
+
+fn expect_server_control_error(payload: Bytes, with_settings: bool, step: u64, expected: u64) {
+    let (mut client, mut server) = peers()
+    settle(mut client, mut server, 1)
+    connected(mut server, false)
+    let c = option.unwrap(client.handle)
+    let ctrl = result.unwrap(quic.open(mut client.q, c, false))
+    let mut wire_bytes: Bytes = b"\x00"
+    if with_settings {
+        list.append(mut wire_bytes, b"\x04\x00")
+    }
+    list.append(mut wire_bytes, payload)
+    let mut now = 1000000u64
+    let res = send_chunked_control(
+        mut client,
+        mut server,
+        CLIENT,
+        SERVER,
+        ctrl,
+        wire_bytes,
+        step,
+        false,
+        mut now,
+    )
+    match res {
+        Error(code) if code == expected => (),
+        Error(code) => fail("expected control error \(expected), got \(code)"),
+        Ok(()) => fail("expected control error \(expected), got Ok"),
+    }
+}
+
+fn expect_client_control_error(payload: Bytes, with_settings: bool, step: u64, expected: u64) {
+    let (mut client, mut server) = peers()
+    settle(mut client, mut server, 1)
+    connected(mut client, true)
+    let s = option.unwrap(server.handle)
+    let ctrl = result.unwrap(quic.open(mut server.q, s, false))
+    let mut wire_bytes: Bytes = b"\x00"
+    if with_settings {
+        list.append(mut wire_bytes, b"\x04\x00")
+    }
+    list.append(mut wire_bytes, payload)
+    let mut now = 1000000u64
+    let res = send_chunked_control(
+        mut server,
+        mut client,
+        SERVER,
+        CLIENT,
+        ctrl,
+        wire_bytes,
+        step,
+        false,
+        mut now,
+    )
+    match res {
+        Error(code) if code == expected => (),
+        Error(code) => fail("expected client control error \(expected), got \(code)"),
+        Ok(()) => fail("expected client control error \(expected), got Ok"),
+    }
+}
+
+fn expect_request_stream_conn_error(payload: Bytes, step: u64, fin: bool, expected: u64) {
+    let (mut client, mut server) = peers()
+    settle(mut client, mut server, 1)
+    connected(mut server, false)
+    let _ = raw_control(mut client)
+    let mut now = 1000000u64
+    settle(mut client, mut server, now)
+    now += 1000000
+    let c = option.unwrap(client.handle)
+    let sid = result.unwrap(quic.open(mut client.q, c, true))
+    let len = list.len(payload)
+    let mut off = 0u64
+    let mut got: Result[(), u64] = Ok(())
+    while off < len {
+        let end = order.min(off + step, len)
+        let last = end == len
+        let _ = quic.write(mut client.q, c, sid, list.slice(payload, off, end), fin && last)
+        let (_, parsed) = pump_h3(mut client, mut server, CLIENT, now)
+        if let Error(code) = parsed {
+            got = Error(code)
+            break
+        }
+        if let Some(mut conn) = server.h {
+            let mut body: Bytes = list.with_capacity(64)
+            if let Error(
+                code,
+            ) = h3.read_data(mut conn, mut server.q, sid, mut body, mut server.events) {
+                if code != wire.H3_REQUEST_CANCELLED {
+                    got = Error(code)
+                    break
+                }
+            }
+        }
+        let _ = pump(mut server, mut client, SERVER, now)
+        now += 100000
+        off = end
+    }
+    match got {
+        Error(code) if code == expected => (),
+        Error(code) => fail("expected request stream conn error \(expected), got \(code)"),
+        Ok(()) => fail("expected request stream conn error \(expected), got Ok"),
+    }
+}
+
+/// RFC 9114 wire-frame, QUIC varint, control stream, and request stream fuzz oracle:
+/// varint edge boundaries and non-minimal encodings, reserved H2 frames, GREASE skipping,
+/// SETTINGS/GOAWAY discipline, DATA-before-HEADERS, truncated frames, 1-byte/random chunk
+/// splits, and thousands of deterministic pseudo-random byte streams with zero panics/OOB/hangs.
+@test
+fn rfc_9114_wire_varint_control_and_stream_fuzz_oracle() -> Result[(), ()] {
+    let edges: List[
+        (u64, u64),
+    ] = [
+        (0u64, 1u64),
+        (1u64, 1u64),
+        (62u64, 1u64),
+        (63u64, 1u64),
+        (64u64, 2u64),
+        (65u64, 2u64),
+        (16382u64, 2u64),
+        (16383u64, 2u64),
+        (16384u64, 4u64),
+        (16385u64, 4u64),
+        (1073741822u64, 4u64),
+        (1073741823u64, 4u64),
+        (1073741824u64, 8u64),
+        (1073741825u64, 8u64),
+        (4611686018427387902u64, 8u64),
+        (4611686018427387903u64, 8u64),
+    ]
+    for (val, width) in edges {
+        assert(wire.varint_len(val) == width)
+        let mut encoded: Bytes = list.new()
+        wire.write_varint(val, mut encoded)
+        assert(list.len(encoded) == width)
+        let mut at = 0u64
+        assert(wire.read_varint(encoded, mut at, width) == Some(val))
+        assert(at == width)
+        for trunc in 0u64 .. width {
+            let mut t = 0u64
+            assert(wire.read_varint(encoded, mut t, trunc) == None)
+        }
+        let mut bad = width + 1
+        assert(wire.read_varint(encoded, mut bad, width) == None)
+        let mut bad2 = 0u64
+        assert(wire.read_varint(encoded, mut bad2, width + 1) == None)
+    }
+    for (
+        val,
+        min_w,
+    ) in [
+        (0u64, 1u64),
+        (1u64, 1u64),
+        (4u64, 1u64),
+        (7u64, 1u64),
+        (0x21u64, 1u64),
+        (63u64, 1u64),
+        (64u64, 2u64),
+        (16383u64, 2u64),
+        (16384u64, 4u64),
+        (1073741823u64, 4u64),
+    ] {
+        for w in [2u64, 4u64, 8u64] {
+            if w >= min_w {
+                let mut raw: Bytes = list.new()
+                push_non_minimal_varint(val, w, mut raw)
+                let mut at = 0u64
+                assert(wire.read_varint(raw, mut at, w) == Some(val))
+                assert(at == w)
+                push_non_minimal_varint(val, w, mut raw)
+                assert(
+                    wire.read_head(raw, 0, 2 * w)
+                        == Some(wire.Head(kind: val, len: val, head: 2 * w)),
+                )
+                for trunc in 0u64 .. 2 * w {
+                    assert(wire.read_head(raw, 0, trunc) == None)
+                }
+            }
+        }
+    }
+    for x in 0u64 .. 0x21 {
+        assert(!wire.is_grease(x))
+    }
+    for n in [0u64, 1u64, 2u64, 7u64, 100u64, 1000000u64, (wire.MAX_VARINT - 0x21) / 0x1f] {
+        let g = 0x1fu64 * n + 0x21
+        assert(wire.is_grease(g))
+        assert(!wire.is_grease(g - 1))
+        if g < wire.MAX_VARINT {
+            assert(!wire.is_grease(g + 1))
+        }
+    }
+    for bad_id in [0x00u64, 0x02u64, 0x03u64, 0x04u64, 0x05u64] {
+        let mut p: Bytes = list.new()
+        wire.write_varint(bad_id, mut p)
+        wire.write_varint(0, mut p)
+        if let Error(code) = wire.read_settings(p, 0, list.len(p)) {
+            assert(code == wire.H3_SETTINGS_ERROR)
+        } else {
+            fail("forbidden HTTP/2 setting accepted")
+        }
+    }
+    for dup_id in [0x01u64, 0x06u64, 0x07u64, 0x08u64, 0x21u64, 0x40u64] {
+        let mut p: Bytes = list.new()
+        wire.write_varint(dup_id, mut p)
+        wire.write_varint(1, mut p)
+        wire.write_varint(dup_id, mut p)
+        wire.write_varint(1, mut p)
+        if let Error(code) = wire.read_settings(p, 0, list.len(p)) {
+            assert(code == wire.H3_SETTINGS_ERROR)
+        } else {
+            fail("duplicate setting accepted")
+        }
+    }
+    let mut valid_settings: Bytes = list.new()
+    push_non_minimal_varint(wire.SETTINGS_QPACK_MAX_TABLE_CAPACITY, 4, mut valid_settings)
+    push_non_minimal_varint(4096, 4, mut valid_settings)
+    push_non_minimal_varint(0x21, 8, mut valid_settings)
+    push_non_minimal_varint(12345, 8, mut valid_settings)
+    let parsed_s = result.unwrap(wire.read_settings(valid_settings, 0, list.len(valid_settings)))
+    assert(wire.setting(parsed_s, wire.SETTINGS_QPACK_MAX_TABLE_CAPACITY) == Some(4096))
+    assert(wire.setting(parsed_s, 0x21) == Some(12345))
+    for trunc in 1u64 .. list.len(valid_settings) {
+        if trunc != 8 {
+            if let Error(code) = wire.read_settings(valid_settings, 0, trunc) {
+                assert(code == wire.H3_FRAME_ERROR)
+            } else {
+                fail("truncated settings accepted")
+            }
+        }
+    }
+
+    for first_kind in [0x00u64, 0x01u64, 0x02u64, 0x06u64, 0x07u64, 0x08u64, 0x09u64, 0x21u64] {
+        let fbytes = wire.frame(first_kind, b"")
+        expect_server_control_error(fbytes, false, 1, wire.H3_MISSING_SETTINGS)
+    }
+    expect_server_control_error(b"\x04\x00", true, 1, wire.H3_FRAME_UNEXPECTED)
+    let mut non_min_settings: Bytes = list.new()
+    push_non_minimal_varint(wire.FRAME_SETTINGS, 8, mut non_min_settings)
+    push_non_minimal_varint(0, 8, mut non_min_settings)
+    expect_server_control_error(non_min_settings, true, 3, wire.H3_FRAME_UNEXPECTED)
+    for bad_id in [0x00u64, 0x02u64, 0x03u64, 0x04u64, 0x05u64] {
+        let mut sp: Bytes = list.new()
+        wire.write_varint(bad_id, mut sp)
+        wire.write_varint(1, mut sp)
+        expect_server_control_error(
+            wire.frame(wire.FRAME_SETTINGS, sp),
+            false,
+            2,
+            wire.H3_SETTINGS_ERROR,
+        )
+    }
+    expect_server_control_error(
+        wire.frame(wire.FRAME_SETTINGS, b"\x08\x02"),
+        false,
+        1,
+        wire.H3_SETTINGS_ERROR,
+    )
+    for bad_kind in [0x00u64, 0x01u64, 0x02u64, 0x05u64, 0x06u64, 0x08u64, 0x09u64] {
+        expect_server_control_error(wire.frame(bad_kind, b"x"), true, 1, wire.H3_FRAME_UNEXPECTED)
+    }
+    expect_client_control_error(
+        wire.frame(wire.FRAME_MAX_PUSH_ID, b""),
+        true,
+        1,
+        wire.H3_FRAME_UNEXPECTED,
+    )
+    expect_client_control_error(
+        wire.frame(wire.FRAME_MAX_PUSH_ID, list.filled(9, 0)),
+        true,
+        4,
+        wire.H3_FRAME_UNEXPECTED,
+    )
+    expect_client_control_error(
+        wire.frame(wire.FRAME_PRIORITY_UPDATE, b"\x00u=0"),
+        true,
+        2,
+        wire.H3_FRAME_UNEXPECTED,
+    )
+    let (mut gc, mut gs) = peers()
+    settle(mut gc, mut gs, 1)
+    let mut tiny = h3.defaults()
+    tiny.settings_bytes = 1
+    tiny.priority_bytes = 0
+    connected_with_limits(mut gc, true, tiny)
+    let sh = option.unwrap(gs.handle)
+    let sctrl = result.unwrap(quic.open(mut gs.q, sh, false))
+    let mut ctrl_stream: Bytes = b"\x00\x04\x00"
+    list.append(mut ctrl_stream, wire.frame(0x21, b""))
+    list.append(mut ctrl_stream, wire.goaway(100))
+    list.append(mut ctrl_stream, wire.frame(0x40, list.filled(17, b'g')))
+    list.append(mut ctrl_stream, wire.goaway(100))
+    list.append(mut ctrl_stream, wire.frame(0x1f * 50 + 0x21, list.filled(1500, b'z')))
+    push_non_minimal_varint(wire.FRAME_GOAWAY, 8, mut ctrl_stream)
+    push_non_minimal_varint(8, 8, mut ctrl_stream)
+    push_non_minimal_varint(16, 8, mut ctrl_stream)
+    list.append(mut ctrl_stream, wire.goaway(0))
+    let mut gnow = 1000000u64
+    result
+        .unwrap(send_chunked_control(
+        mut gs,
+        mut gc,
+        SERVER,
+        CLIENT,
+        sctrl,
+        ctrl_stream,
+        7,
+        false,
+        mut gnow,
+    ))
+    let mut seen_goaways: List[u64] = list.new()
+    for ev in gc.events {
+        if let Goaway(id) = ev {
+            list.push(mut seen_goaways, id)
+        }
+    }
+    assert(seen_goaways == [100u64, 100u64, 16u64, 0u64])
+    assert(
+        send_chunked_control(
+            mut gs,
+            mut gc,
+            SERVER,
+            CLIENT,
+            sctrl,
+            wire.goaway(4),
+            1,
+            false,
+            mut gnow,
+        )
+            == Error(wire.H3_ID_ERROR),
+    )
+    for bad_gid in [1u64, 2u64, 3u64, 5u64] {
+        expect_client_control_error(wire.goaway(bad_gid), true, 1, wire.H3_ID_ERROR)
+    }
+    expect_client_control_error(wire.frame(wire.FRAME_GOAWAY, b""), true, 1, wire.H3_FRAME_ERROR)
+    expect_client_control_error(
+        wire.frame(wire.FRAME_GOAWAY, b"\x00\x00"),
+        true,
+        1,
+        wire.H3_FRAME_ERROR,
+    )
+    expect_client_control_error(
+        wire.frame(wire.FRAME_GOAWAY, list.filled(9, 0)),
+        true,
+        3,
+        wire.H3_FRAME_ERROR,
+    )
+    let mut inc_goaway = wire.goaway(10)
+    list.append(mut inc_goaway, wire.goaway(11))
+    expect_server_control_error(inc_goaway, true, 1, wire.H3_ID_ERROR)
+    for uni_kind in [0x00u8, 0x02u8, 0x03u8] {
+        let (mut cc, mut cs) = peers()
+        settle(mut cc, mut cs, 1)
+        connected(mut cs, false)
+        let ch = option.unwrap(cc.handle)
+        let s1 = result.unwrap(quic.open(mut cc.q, ch, false))
+        let mut one: Bytes = list.new()
+        list.push(mut one, uni_kind)
+        raw_send(mut cc, s1, one, true)
+        let (_, closed_err) = pump_h3(mut cc, mut cs, CLIENT, 1000000)
+        assert(closed_err == Error(wire.H3_CLOSED_CRITICAL_STREAM))
+
+        let (mut dc, mut ds) = peers()
+        settle(mut dc, mut ds, 1)
+        connected(mut ds, false)
+        let dh = option.unwrap(dc.handle)
+        let u1 = result.unwrap(quic.open(mut dc.q, dh, false))
+        let u2 = result.unwrap(quic.open(mut dc.q, dh, false))
+        let mut p1: Bytes = list.new()
+        list.push(mut p1, uni_kind)
+        if uni_kind == 0 {
+            list.append(mut p1, b"\x04\x00")
+        }
+        raw_send(mut dc, u1, p1, false)
+        settle(mut dc, mut ds, 1000000)
+        let mut p2: Bytes = list.new()
+        list.push(mut p2, uni_kind)
+        raw_send(mut dc, u2, p2, false)
+        let (_, dup_err) = pump_h3(mut dc, mut ds, CLIENT, 2000000)
+        assert(dup_err == Error(wire.H3_STREAM_CREATION_ERROR))
+    }
+
+    for bad_req_frame in [
+        wire.FRAME_SETTINGS,
+        wire.FRAME_GOAWAY,
+        wire.FRAME_MAX_PUSH_ID,
+        wire.FRAME_CANCEL_PUSH,
+        wire.FRAME_PUSH_PROMISE,
+        wire.FRAME_PRIORITY_UPDATE,
+        wire.FRAME_PRIORITY_UPDATE_PUSH,
+        0x02u64,
+        0x06u64,
+        0x08u64,
+        0x09u64,
+    ] {
+        expect_request_stream_conn_error(
+            wire.frame(bad_req_frame, b""),
+            1,
+            false,
+            wire.H3_FRAME_UNEXPECTED,
+        )
+    }
+    expect_request_stream_conn_error(
+        wire.frame(wire.FRAME_DATA, b""),
+        1,
+        true,
+        wire.H3_FRAME_UNEXPECTED,
+    )
+    expect_request_stream_conn_error(
+        wire.frame(wire.FRAME_DATA, b"hi"),
+        1,
+        true,
+        wire.H3_FRAME_UNEXPECTED,
+    )
+    let valid_head = stream.headers(flat(get()))
+    let valid_trailer = stream.headers(flat(list_f1(f(b"x-t", b"1"))))
+    let mut data_after_trailers = clone(valid_head)
+    list.append(mut data_after_trailers, valid_trailer)
+    list.append(mut data_after_trailers, wire.frame(wire.FRAME_DATA, b"x"))
+    expect_request_stream_conn_error(data_after_trailers, 5, true, wire.H3_FRAME_UNEXPECTED)
+    let mut hdr_after_trailers = clone(valid_head)
+    list.append(mut hdr_after_trailers, valid_trailer)
+    list.append(mut hdr_after_trailers, valid_trailer)
+    expect_request_stream_conn_error(hdr_after_trailers, 5, true, wire.H3_FRAME_UNEXPECTED)
+    let mut blocked_after_trailers = clone(valid_head)
+    list.append(mut blocked_after_trailers, valid_trailer)
+    list.append(mut blocked_after_trailers, wire.frame(wire.FRAME_HEADERS, b"\x02\x80\x10"))
+    expect_request_stream_conn_error(blocked_after_trailers, 5, false, wire.H3_FRAME_UNEXPECTED)
+    for trunc_wire in [
+        b"\x01",
+        b"\x40",
+        b"\x01\xc0\x00\x00",
+        b"\x01\x05\x00\x00",
+        b"\x21\x0a12345",
+    ] {
+        expect_request_stream_conn_error(trunc_wire, 1, true, wire.H3_FRAME_ERROR)
+    }
+    let mut trunc_data = clone(valid_head)
+    list.append(mut trunc_data, b"\x00\x0a123")
+    expect_request_stream_conn_error(trunc_data, 64, true, wire.H3_FRAME_ERROR)
+    let mut post = get()
+    post[0] = f(b":method", b"POST")
+    let mut encoded_post: Bytes = list.new()
+    qpack.encode_section(flat(post), mut encoded_post)
+    let mut complex_req: Bytes = list.new()
+    push_non_minimal_varint(0x21, 8, mut complex_req)
+    push_non_minimal_varint(1200, 8, mut complex_req)
+    list.append(mut complex_req, list.filled(1200, b'g'))
+    push_non_minimal_varint(wire.FRAME_HEADERS, 4, mut complex_req)
+    push_non_minimal_varint(list.len(encoded_post), 4, mut complex_req)
+    list.append(mut complex_req, encoded_post)
+    list.append(mut complex_req, wire.frame(0x40, b"skip-me"))
+    push_non_minimal_varint(wire.FRAME_DATA, 2, mut complex_req)
+    push_non_minimal_varint(5, 2, mut complex_req)
+    list.append(mut complex_req, b"hello")
+    list.append(mut complex_req, wire.frame(0x1f * 300 + 0x21, b""))
+    list.append(mut complex_req, wire.frame(wire.FRAME_DATA, b" world"))
+    list.append(mut complex_req, stream.headers(flat(list_f1(f(b"x-end", b"yes")))))
+    list.append(mut complex_req, wire.frame(0x5f, b"tail"))
+    for step in [1u64, 13u64, 2048u64] {
+        let (mut cc, mut cs) = peers()
+        settle(mut cc, mut cs, 1)
+        connected(mut cs, false)
+        let _ = raw_control(mut cc)
+        let mut now = 1000000u64
+        settle(mut cc, mut cs, now)
+        let ch = option.unwrap(cc.handle)
+        let sid = result.unwrap(quic.open(mut cc.q, ch, true))
+        let mut off = 0u64
+        let mut got_body: Bytes = list.new()
+        let mut got_req = false
+        let mut got_tr = false
+        let mut got_fin = false
+        while off < list.len(complex_req) {
+            let end = order.min(off + step, list.len(complex_req))
+            let last = end == list.len(complex_req)
+            raw_send(mut cc, sid, list.slice(complex_req, off, end), last)
+            now += 100000
+            settle(mut cc, mut cs, now)
+            while list.len(cs.events) > 0 {
+                match list.remove(mut cs.events, 0) {
+                    Requested(id, r, false) if id == sid && asked(r).method == b"POST" => {
+                        got_req = true
+                    },
+                    Body(id, _) if id == sid => {
+                        let mut part: Bytes = list.with_capacity(32)
+                        let _ = read_body(mut cs, sid, mut part)
+                        list.append(mut got_body, part)
+                    },
+                    Trailers(
+                        id,
+                        tf,
+                    ) if id == sid && listed(tf, 0) == list_f1(f(b"x-end", b"yes")) => {
+                        got_tr = true
+                    },
+                    Finished(id) if id == sid => {
+                        got_fin = true
+                    },
+                    _ => fail("unexpected event on complex GREASE + non-minimal request"),
+                }
+            }
+            off = end
+        }
+        assert(got_req && got_tr && got_fin && got_body == b"hello world")
+        release_slot(mut cs, sid)
+    }
+
+    let mut rng = 0x13198a2e03707344u64
+    let mut wire_buf: Bytes = list.with_capacity(64)
+    for _ in 0u64 .. 3000 {
+        list.clear(mut wire_buf)
+        let len = next_word(mut rng) % 48
+        for _ in 0u64 .. len {
+            list.push(mut wire_buf, int.truncate(next_word(mut rng)))
+        }
+        let mut pos = 0u64
+        let mut steps = 0u64
+        while pos < len && steps < 64 {
+            let before = pos
+            match wire.read_varint(wire_buf, mut pos, len) {
+                Some(_) => assert(pos > before && pos <= len),
+                None => break,
+            }
+            steps += 1
+        }
+        if let Some(h) = wire.read_head(wire_buf, 0, len) {
+            assert(h.head >= 2 && h.head <= 16 && h.head <= len)
+        }
+        match wire.read_settings(wire_buf, 0, len) {
+            Ok(_) => (),
+            Error(code) => assert(code == wire.H3_FRAME_ERROR || code == wire.H3_SETTINGS_ERROR),
+        }
+    }
+    let (mut fc, mut fs) = peers_with_streams(128)
+    settle(mut fc, mut fs, 1)
+    connected(mut fs, false)
+    let _ = raw_control(mut fc)
+    let mut fnow = 1000000u64
+    settle(mut fc, mut fs, fnow)
+    let mut live_conn = true
+    for i in 0u64 .. 120 {
+        if !live_conn {
+            let (nc, ns) = peers_with_streams(128)
+            fc = take nc
+            fs = take ns
+            settle(mut fc, mut fs, 1)
+            connected(mut fs, false)
+            let _ = raw_control(mut fc)
+            fnow = 1000000
+            settle(mut fc, mut fs, fnow)
+            live_conn = true
+        }
+        let fh = option.unwrap(fc.handle)
+        let sid = match quic.open(mut fc.q, fh, true) {
+            Ok(id) => id,
+            Error(_) => {
+                live_conn = false
+                continue
+            },
+        }
+        let mut payload: Bytes = list.new()
+        let flavor = next_word(mut rng) % 3
+        if flavor == 0 {
+            let n = next_word(mut rng) % 32
+            for _ in 0u64 .. n {
+                list.push(mut payload, int.truncate(next_word(mut rng)))
+            }
+        } else if flavor == 1 {
+            payload = clone(valid_head)
+            if list.len(payload) > 0 {
+                let idx = next_word(mut rng) % list.len(payload)
+                payload[idx] = payload[idx] ^ int.truncate(1 + next_word(mut rng) % 255)
+            }
+            if next_word(mut rng) % 2 == 0 && list.len(payload) > 1 {
+                let cut = next_word(mut rng) % list.len(payload)
+                list.truncate(mut payload, cut)
+            }
+        } else {
+            payload = clone(valid_head)
+            let extra = 1 + next_word(mut rng) % 20
+            for _ in 0u64 .. extra {
+                list.push(mut payload, int.truncate(next_word(mut rng)))
+            }
+        }
+        let fin = next_word(mut rng) % 2 == 0
+        let mut off = 0u64
+        let plen = list.len(payload)
+        while off < plen || (plen == 0 && fin) {
+            let chunk = 1 + next_word(mut rng) % 9
+            let end = order.min(off + chunk, plen)
+            let last = end == plen
+            let _ = quic.write(mut fc.q, fh, sid, list.slice(payload, off, end), fin && last)
+            fnow += 50000
+            let (_, parsed) = pump_h3(mut fc, mut fs, CLIENT, fnow)
+            if let Error(code) = parsed {
+                assert(is_rfc_h3_error(code))
+                live_conn = false
+                break
+            }
+            if let Some(mut conn) = fs.h {
+                let mut body: Bytes = list.with_capacity(32)
+                if let Error(
+                    code,
+                ) = h3.read_data(mut conn, mut fs.q, sid, mut body, mut fs.events) {
+                    assert(is_rfc_h3_error(code))
+                    if code != wire.H3_REQUEST_CANCELLED && code != wire.H3_MESSAGE_ERROR {
+                        live_conn = false
+                        break
+                    }
+                }
+            }
+            let _ = pump(mut fs, mut fc, SERVER, fnow)
+            if last {
+                break
+            }
+            off = end
+        }
+        while list.len(fs.events) > 0 {
+            if let Requested(id, ..) = list.remove(mut fs.events, 0) {
+                if live_conn {
+                    release_slot(mut fs, id)
+                }
+            }
+        }
+        let _ = i
+    }
+    for _ in 0u64 .. 40 {
+        let (mut cc, mut cs) = peers()
+        settle(mut cc, mut cs, 1)
+        connected(mut cs, false)
+        let ch = option.unwrap(cc.handle)
+        let ctrl = result.unwrap(quic.open(mut cc.q, ch, false))
+        let mut payload: Bytes = b"\x00"
+        if next_word(mut rng) % 3 != 0 {
+            list.append(mut payload, b"\x04\x00")
+        }
+        let n = 1 + next_word(mut rng) % 28
+        for _ in 0u64 .. n {
+            list.push(mut payload, int.truncate(next_word(mut rng)))
+        }
+        let mut cnow = 1000000u64
+        let step = 1 + next_word(mut rng) % 6
+        let res = send_chunked_control(
+            mut cc,
+            mut cs,
+            CLIENT,
+            SERVER,
+            ctrl,
+            payload,
+            step,
+            next_word(mut rng) % 4 == 0,
+            mut cnow,
+        )
+        if let Error(code) = res {
+            assert(is_rfc_h3_error(code))
+        }
+    }
+    Ok(())
+}
+
+type RefTable {
+    entries: List[Field],
+    capacity: u64,
+    max_capacity: u64,
+    used: u64,
+    inserts: u64
+}
+
+fn ref_table(max_capacity: u64) -> RefTable {
+    RefTable(entries: list.new(), capacity: 0, max_capacity: max_capacity, used: 0, inserts: 0)
+}
+
+fn ref_evict(mut t: RefTable, target: u64) {
+    while t.used > target {
+        let old = list.remove(mut t.entries, 0)
+        t.used -= list.len(old.name) + list.len(old.value) + 32
+    }
+}
+
+fn ref_insert(mut t: RefTable, name: Bytes, value: Bytes) {
+    let sz = list.len(name) + list.len(value) + 32
+    assert(sz <= t.capacity)
+    let target = t.capacity - sz
+    ref_evict(mut t, target)
+    list.push(mut t.entries, f(name, value))
+    t.used += sz
+    t.inserts += 1
+}
+
+fn ref_get(t: RefTable, abs: u64) -> Field {
+    let first = t.inserts - list.len(t.entries)
+    assert(abs >= first && abs < t.inserts)
+    clone(t.entries[abs - first])
+}
+
+fn write_raw_or_huffman(s: Bytes, bits: u64, flags: u8, h_bit: u8, use_huff: bool, mut out: Bytes) {
+    if use_huff {
+        let hlen = http_wire.field_coding.huffman_len(s)
+        http_wire.field_coding.write_prefixed(hlen, bits, flags | h_bit, mut out)
+        http_wire.field_coding.huffman_encode(s, mut out)
+    } else {
+        http_wire.field_coding.write_prefixed(list.len(s), bits, flags, mut out)
+        list.append(mut out, s)
+    }
+}
+
+fn feed_encoder_chunked(mut d: qpack.Decoder, wire_bytes: Bytes, step: u64) {
+    let len = list.len(wire_bytes)
+    let mut buf: Bytes = list.new()
+    let mut off = 0u64
+    let mut total_used = 0u64
+    while off < len {
+        let end = order.min(off + step, len)
+        list.append(mut buf, list.slice(wire_bytes, off, end))
+        let used = result.unwrap(qpack.receive_encoder(mut d, buf))
+        assert(used <= list.len(buf))
+        list.drop_prefix(mut buf, used)
+        total_used += used
+        off = end
+    }
+    assert(total_used == len && list.is_empty(buf))
+}
+
+fn feed_decoder_chunked(mut e: qpack.Encoder, wire_bytes: Bytes, step: u64) {
+    let len = list.len(wire_bytes)
+    let mut buf: Bytes = list.new()
+    let mut off = 0u64
+    let mut total_used = 0u64
+    while off < len {
+        let end = order.min(off + step, len)
+        list.append(mut buf, list.slice(wire_bytes, off, end))
+        let used = result.unwrap(qpack.receive_decoder(mut e, buf))
+        assert(used <= list.len(buf))
+        list.drop_prefix(mut buf, used)
+        total_used += used
+        off = end
+    }
+    assert(total_used == len && list.is_empty(buf))
+}
+
+type InFlight {
+    stream: u64,
+    section: Bytes,
+    expected: List[Field]
+}
+
+fn random_field_list(mut rng: u64, cap: u64) -> qpack.Fields {
+    let mut out = qpack.empty_fields()
+    let n = 1 + next_word(mut rng) % 8
+    let secret_names = [b"cookie", b"set-cookie", b"authorization", b"proxy-authorization"]
+    for _ in 0u64 .. n {
+        let kind = next_word(mut rng) % 8
+        if kind == 0 {
+            let idx = next_word(mut rng) % qpack.STATIC_COUNT
+            let mut nm: Bytes = list.new()
+            let mut vl: Bytes = list.new()
+            qpack.push_static_name(idx, mut nm)
+            qpack.push_static_value(idx, mut vl)
+            qpack.push(mut out, nm, vl, false)
+        } else if kind == 1 {
+            let idx = next_word(mut rng) % qpack.STATIC_COUNT
+            let mut nm: Bytes = list.new()
+            qpack.push_static_name(idx, mut nm)
+            let vkind = next_word(mut rng) % 4
+            let vl: Bytes = if vkind == 0 {
+                list.new()
+            } else if vkind == 1 {
+                clone(string.as_bytes("val-\(next_word(mut rng) % 12)"))
+            } else if vkind == 2 {
+                list.filled(1 + next_word(mut rng) % 12, b'~')
+            } else {
+                clone(b"obs\x80\xfe\xff!")
+            }
+            qpack.push(mut out, nm, vl, false)
+        } else if kind <= 4 {
+            let ni = next_word(mut rng) % 16
+            let vi = next_word(mut rng) % 6
+            let nm = string.as_bytes("x-dyn-\(ni)")
+            let vl: Bytes = if vi == 5 {
+                list.filled(8, b'~')
+            } else {
+                clone(string.as_bytes("payload-\(vi)"))
+            }
+            qpack.push(mut out, nm, vl, false)
+        } else if kind == 5 {
+            let nm = secret_names[next_word(mut rng) % 4]
+            let vl = string.as_bytes("tok-\(next_word(mut rng) % 32)")
+            qpack.push(mut out, nm, vl, next_word(mut rng) % 2 == 0)
+        } else if kind == 6 {
+            let vl = string.as_bytes("/items/\(next_word(mut rng) % 64)")
+            qpack.push(mut out, b":path", vl, false)
+        } else {
+            let big = order.min(cap + 16, 600u64)
+            qpack.push(mut out, b"x-oversized", list.filled(big, b'a'), next_word(mut rng) % 2 == 0)
+        }
+    }
+    take out
+}
+
+fn check_decode_err(section: Bytes, max_size: u64, expected: qpack.QpackError, label: String) {
+    let mut fields = qpack.empty_fields()
+    match qpack.decode_section(section, 0, list.len(section), max_size, mut fields) {
+        Error(e) if e == expected => (),
+        _ => fail("expected QPACK section error for \(label)"),
+    }
+}
+
+/// RFC 9204 QPACK dynamic-table and encoder/decoder stream differential & adversarial fuzz
+/// oracle: multi-stream randomized round-trip with out-of-order blocking & chunk splits,
+/// wire-level reference-table parity across all 5 field representations and RIC wraparound,
+/// illegal Huffman EOS/padding, varint overflow, OOB indices, and 2,500 adversarial fuzz inputs.
+@test
+fn rfc_9204_qpack_differential_and_adversarial_fuzz_oracle() -> Result[(), ()] {
+    let mut rng = 0xa4093822299f31d0u64
+
+    for (
+        cap,
+        blocked_lim,
+        pending_lim,
+        rounds,
+    ) in [
+        (0u64, 0u64, 0u64, 80u64),
+        (64u64, 0u64, 4u64, 160u64),
+        (64u64, 2u64, 8u64, 200u64),
+        (128u64, 3u64, 12u64, 180u64),
+        (512u64, 4u64, 16u64, 160u64),
+        (4096u64, 8u64, 32u64, 160u64),
+    ] {
+        let mut enc = result.unwrap(qpack.encoder(cap, cap, blocked_lim, pending_lim))
+        let mut dec = result.unwrap(qpack.decoder(cap, blocked_lim))
+        let mut pending_enc: Bytes = list.new()
+        let mut pending_dec: Bytes = list.new()
+        let mut queue: List[InFlight] = list.new()
+        let mut decoded_total = 0u64
+        for round in 0u64 .. rounds {
+            let stream_id = (round % 12) * 4
+            let input = random_field_list(mut rng, cap)
+            let expected = listed(input, 0)
+            let mut inst: Bytes = list.new()
+            let mut section: Bytes = list.new()
+            let dynamic = result
+                .unwrap(qpack.encode(mut enc, stream_id, input, mut inst, mut section))
+            list.append(mut pending_enc, inst)
+            if dynamic && next_word(mut rng) % 23 == 0 {
+                qpack.discard_section(mut enc, stream_id)
+            } else {
+                list.push(
+                    mut queue,
+                    InFlight(stream: stream_id, section: take section, expected: take expected),
+                )
+            }
+            let flush_enc_now = next_word(mut rng) % 3 != 0 || list.len(queue) > blocked_lim
+            if flush_enc_now && !list.is_empty(pending_enc) {
+                let step = 1 + next_word(mut rng) % 5
+                feed_encoder_chunked(mut dec, pending_enc, step)
+                list.clear(mut pending_enc)
+            }
+            let mut i = 0u64
+            while i < list.len(queue) {
+                let mut fields = qpack.empty_fields()
+                let mut fb: Bytes = list.new()
+                let sid = queue[i].stream
+                let res = qpack.decode(mut dec, sid, queue[i].section, 65536, mut fields, mut fb)
+                match res {
+                    Ok(Decoded) => {
+                        assert(listed(fields, 0) == queue[i].expected)
+                        list.append(mut pending_dec, fb)
+                        let _ = list.remove(mut queue, i)
+                        decoded_total += 1
+                    },
+                    Ok(Waiting) => {
+                        assert(blocked_lim > 0)
+                        if next_word(mut rng) % 19 == 0 {
+                            qpack.cancel(mut dec, sid, mut pending_dec)
+                            let mut j = 0u64
+                            while j < list.len(queue) {
+                                if queue[j].stream == sid {
+                                    let _ = list.remove(mut queue, j)
+                                } else {
+                                    j += 1
+                                }
+                            }
+                        } else {
+                            i += 1
+                        }
+                    },
+                    Error(_) => fail("valid encoder output failed to decode"),
+                }
+                let (used, _, blocked) = qpack.decoder_usage(dec)
+                assert(used <= cap && blocked <= blocked_lim)
+            }
+            if !list.is_empty(pending_dec) && (next_word(mut rng) % 2 == 0 || round + 1 == rounds) {
+                let step = 1 + next_word(mut rng) % 3
+                feed_decoder_chunked(mut enc, pending_dec, step)
+                list.clear(mut pending_dec)
+            }
+        }
+        if !list.is_empty(pending_enc) {
+            feed_encoder_chunked(mut dec, pending_enc, 1)
+            list.clear(mut pending_enc)
+        }
+        while list.len(queue) > 0 {
+            let item = list.remove(mut queue, 0)
+            let mut fields = qpack.empty_fields()
+            let res = qpack.decode(
+                mut dec,
+                item.stream,
+                item.section,
+                65536,
+                mut fields,
+                mut pending_dec,
+            )
+            if let Ok(Decoded) = res {} else {
+                fail("queued section failed to unblock after draining encoder stream")
+            }
+            assert(listed(fields, 0) == item.expected)
+            decoded_total += 1
+        }
+        if !list.is_empty(pending_dec) {
+            feed_decoder_chunked(mut enc, pending_dec, 1)
+        }
+        let (used, inserts, blocked) = qpack.decoder_usage(dec)
+        assert(used <= cap && blocked == 0 && decoded_total > 0)
+        if cap == 64 && blocked_lim == 2 {
+            assert(inserts >= 20)
+        }
+    }
+
+    let max_cap = 128u64
+    let mut dec_full = result.unwrap(qpack.decoder(max_cap, 4))
+    let mut dec_1b = result.unwrap(qpack.decoder(max_cap, 4))
+    let mut model = ref_table(max_cap)
+    let mut set128: Bytes = list.new()
+    http_wire.field_coding.write_prefixed(128, 5, 0x20, mut set128)
+    assert(result.unwrap(qpack.receive_encoder(mut dec_full, set128)) == list.len(set128))
+    feed_encoder_chunked(mut dec_1b, set128, 1)
+    model.capacity = 128
+
+    let mut set64: Bytes = list.new()
+    http_wire.field_coding.write_prefixed(64, 5, 0x20, mut set64)
+    assert(result.unwrap(qpack.receive_encoder(mut dec_full, set64)) == list.len(set64))
+    feed_encoder_chunked(mut dec_1b, set64, 1)
+    ref_evict(mut model, 64)
+    model.capacity = 64
+
+    let mut ins40: Bytes = list.new()
+    write_raw_or_huffman(b"x-a", 5, 0x40, 0x20, true, mut ins40)
+    write_raw_or_huffman(b"12345", 7, 0x00, 0x80, false, mut ins40)
+    list.push(mut ins40, 0x00)
+    http_wire.field_coding.write_prefixed(0, 6, 0x80, mut ins40)
+    write_raw_or_huffman(b"67890", 7, 0x00, 0x80, true, mut ins40)
+    assert(result.unwrap(qpack.receive_encoder(mut dec_full, ins40)) == list.len(ins40))
+    feed_encoder_chunked(mut dec_1b, ins40, 1)
+    ref_insert(mut model, b"x-a", b"12345")
+    ref_insert(mut model, b"x-a", b"12345")
+    ref_insert(mut model, b"x-a", b"67890")
+    assert(qpack.decoder_usage(dec_full) == (model.used, model.inserts, 0))
+    assert(qpack.decoder_usage(dec_1b) == (model.used, model.inserts, 0))
+
+    assert(result.unwrap(qpack.receive_encoder(mut dec_full, b"\x20")) == 1)
+    feed_encoder_chunked(mut dec_1b, b"\x20", 1)
+    ref_evict(mut model, 0)
+    model.capacity = 0
+    assert(qpack.decoder_usage(dec_full) == (0, model.inserts, 0))
+
+    assert(result.unwrap(qpack.receive_encoder(mut dec_full, set128)) == list.len(set128))
+    feed_encoder_chunked(mut dec_1b, set128, 1)
+    model.capacity = 128
+
+    for step in 0u64 .. 60 {
+        let mut inst: Bytes = list.new()
+        let op = next_word(mut rng) % 4
+        let use_huff = next_word(mut rng) % 2 == 0
+        if op == 0 || list.is_empty(model.entries) {
+            let nm = string.as_bytes("x-k\(step % 9)")
+            let vl = string.as_bytes("v\(step)")
+            write_raw_or_huffman(nm, 5, 0x40, 0x20, use_huff, mut inst)
+            write_raw_or_huffman(vl, 7, 0x00, 0x80, !use_huff, mut inst)
+            ref_insert(mut model, nm, vl)
+        } else if op == 1 {
+            let sidx = next_word(mut rng) % qpack.STATIC_COUNT
+            let mut nm: Bytes = list.new()
+            qpack.push_static_name(sidx, mut nm)
+            let vl = string.as_bytes("sv\(step)")
+            if list.len(nm) + list.len(vl) + 32 <= model.capacity {
+                http_wire.field_coding.write_prefixed(sidx, 6, 0xc0, mut inst)
+                write_raw_or_huffman(vl, 7, 0x00, 0x80, use_huff, mut inst)
+                ref_insert(mut model, nm, vl)
+            }
+        } else if op == 2 {
+            let rel = next_word(mut rng) % list.len(model.entries)
+            let abs = model.inserts - rel - 1
+            let orig = ref_get(model, abs)
+            let vl = string.as_bytes("dv\(step)")
+            if list.len(orig.name) + list.len(vl) + 32 <= model.capacity {
+                http_wire.field_coding.write_prefixed(rel, 6, 0x80, mut inst)
+                write_raw_or_huffman(vl, 7, 0x00, 0x80, use_huff, mut inst)
+                ref_insert(mut model, orig.name, vl)
+            }
+        } else {
+            let rel = next_word(mut rng) % list.len(model.entries)
+            let abs = model.inserts - rel - 1
+            let orig = ref_get(model, abs)
+            http_wire.field_coding.write_prefixed(rel, 5, 0x00, mut inst)
+            ref_insert(mut model, orig.name, orig.value)
+        }
+        if !list.is_empty(inst) {
+            assert(result.unwrap(qpack.receive_encoder(mut dec_full, inst)) == list.len(inst))
+            feed_encoder_chunked(mut dec_1b, inst, 1)
+            assert(qpack.decoder_usage(dec_full) == (model.used, model.inserts, 0))
+            assert(qpack.decoder_usage(dec_1b) == (model.used, model.inserts, 0))
+        }
+        if list.len(model.entries) >= 2 {
+            let ric = model.inserts
+            let first = model.inserts - list.len(model.entries)
+            let neg_base = next_word(mut rng) % 2 == 0
+            let base = if neg_base {
+                first + next_word(mut rng) % (ric - first)
+            } else {
+                ric + next_word(mut rng) % 3
+            }
+            let max_entries = max_cap / 32
+            let enc_ric = ric % (2 * max_entries) + 1
+            let mut section: Bytes = list.new()
+            http_wire.field_coding.write_prefixed(enc_ric, 8, 0, mut section)
+            if base < ric {
+                http_wire.field_coding.write_prefixed(ric - base - 1, 7, 0x80, mut section)
+            } else {
+                http_wire.field_coding.write_prefixed(base - ric, 7, 0x00, mut section)
+            }
+            let mut expected: List[Field] = list.new()
+            http_wire.field_coding.write_prefixed(17, 6, 0xc0, mut section)
+            list.push(mut expected, f(b":method", b"GET"))
+            if base > first {
+                let abs = first + next_word(mut rng) % (order.min(base, ric) - first)
+                let rel = base - abs - 1
+                http_wire.field_coding.write_prefixed(rel, 6, 0x80, mut section)
+                list.push(mut expected, ref_get(model, abs))
+                let val_c = b"rel-val"
+                http_wire.field_coding.write_prefixed(rel, 4, 0x40, mut section)
+                write_raw_or_huffman(val_c, 7, 0x00, 0x80, step % 2 == 0, mut section)
+                list.push(mut expected, f(ref_get(model, abs).name, val_c))
+            }
+            if base < ric {
+                let pb = next_word(mut rng) % (ric - base)
+                let abs = base + pb
+                http_wire.field_coding.write_prefixed(pb, 4, 0x10, mut section)
+                list.push(mut expected, ref_get(model, abs))
+                let val_e = b"post-val"
+                http_wire.field_coding.write_prefixed(pb, 3, 0x00, mut section)
+                write_raw_or_huffman(val_e, 7, 0x00, 0x80, step % 2 == 1, mut section)
+                list.push(mut expected, f(ref_get(model, abs).name, val_e))
+            }
+            http_wire.field_coding.write_prefixed(1, 4, 0x50, mut section)
+            write_raw_or_huffman(b"/p", 7, 0x00, 0x80, true, mut section)
+            list.push(mut expected, f(b":path", b"/p"))
+            write_raw_or_huffman(b"x-lit", 3, 0x20, 0x08, step % 2 == 0, mut section)
+            write_raw_or_huffman(b"lit-v", 7, 0x00, 0x80, step % 2 == 1, mut section)
+            list.push(mut expected, f(b"x-lit", b"lit-v"))
+
+            let mut out1 = qpack.empty_fields()
+            let mut out2 = qpack.empty_fields()
+            let mut fb1: Bytes = list.new()
+            let mut fb2: Bytes = list.new()
+            if let Ok(
+                Decoded,
+            ) = qpack.decode(mut dec_full, step * 4, section, 4096, mut out1, mut fb1) {} else {
+                fail("wire-level reference section failed to decode on dec_full")
+            }
+            if let Ok(
+                Decoded,
+            ) = qpack.decode(mut dec_1b, step * 4, section, 4096, mut out2, mut fb2) {} else {
+                fail("wire-level reference section failed to decode on dec_1b")
+            }
+            assert(listed(out1, 0) == expected && listed(out2, 0) == expected && fb1 == fb2)
+        }
+    }
+
+    let bad_huffs: List[
+        Bytes,
+    ] = [
+        hex(b"ffffffff"),
+        hex(b"1fffffffef"),
+        hex(b"ff"),
+        hex(b"1fff"),
+        hex(b"07ff"),
+        hex(b"18"),
+        hex(b"19"),
+        hex(b"1a"),
+        hex(b"1b"),
+        hex(b"1c"),
+        hex(b"1d"),
+        hex(b"1e"),
+        hex(b"fe00"),
+        hex(b"fe3e"),
+    ]
+    for bh in bad_huffs {
+        let mut s_val: Bytes = b"\x00\x00\x51"
+        http_wire.field_coding.write_prefixed(list.len(bh), 7, 0x80, mut s_val)
+        list.append(mut s_val, bh)
+        check_decode_err(s_val, 4096, Decompression, "bad huffman value in section")
+        let mut s_name: Bytes = b"\x00\x00"
+        http_wire.field_coding.write_prefixed(list.len(bh), 3, 0x28, mut s_name)
+        list.append(mut s_name, bh)
+        list.push(mut s_name, 0x00)
+        check_decode_err(s_name, 4096, Decompression, "bad huffman name in section")
+        let mut ed = result.unwrap(qpack.decoder(128, 0))
+        assert(result.unwrap(qpack.receive_encoder(mut ed, b"\x3f\x61")) == 2)
+        let mut e_name: Bytes = list.new()
+        http_wire.field_coding.write_prefixed(list.len(bh), 5, 0x60, mut e_name)
+        list.append(mut e_name, bh)
+        list.push(mut e_name, 0x00)
+        if let Error(EncoderStream) = qpack.receive_encoder(mut ed, e_name) {} else {
+            fail("bad huffman name accepted on encoder stream")
+        }
+        let mut e_val: Bytes = b"\xc1"
+        http_wire.field_coding.write_prefixed(list.len(bh), 7, 0x80, mut e_val)
+        list.append(mut e_val, bh)
+        if let Error(EncoderStream) = qpack.receive_encoder(mut ed, e_val) {} else {
+            fail("bad huffman value accepted on encoder stream")
+        }
+    }
+    let overflow_tail = b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01"
+    for prefix_case in [b"\xff", b"\x00\x7f", b"\x00\x00\xff", b"\x00\x00\x1f", b"\x00\x00\x27"] {
+        let mut ov = clone(prefix_case)
+        list.append(mut ov, overflow_tail)
+        check_decode_err(ov, 4096, Decompression, "section varint overflow")
+    }
+    for enc_ov_head in [b"\x3f", b"\x1f", b"\xff", b"\x5f"] {
+        let mut ed = result.unwrap(qpack.decoder(128, 0))
+        assert(result.unwrap(qpack.receive_encoder(mut ed, b"\x3f\x61")) == 2)
+        let mut ov = clone(enc_ov_head)
+        list.append(mut ov, overflow_tail)
+        if let Error(EncoderStream) = qpack.receive_encoder(mut ed, ov) {} else {
+            fail("encoder stream varint overflow accepted")
+        }
+    }
+    for dec_ov_head in [b"\xff", b"\x7f", b"\x3f"] {
+        let mut en = result.unwrap(qpack.encoder(128, 128, 2, 4))
+        let mut ov = clone(dec_ov_head)
+        list.append(mut ov, overflow_tail)
+        if let Error(DecoderStream) = qpack.receive_decoder(mut en, ov) {} else {
+            fail("decoder stream varint overflow accepted")
+        }
+    }
+    for bad_sec in [
+        hex(b"0000ff24"),
+        hex(b"0000ff25"),
+        hex(b"0000ffbf01"),
+        hex(b"00005f5400"),
+        hex(b"000580"),
+        hex(b"000510"),
+        hex(b"00054000"),
+        hex(b"00050000"),
+        hex(b"0080"),
+        hex(b"0100"),
+    ] {
+        check_decode_err(bad_sec, 4096, Decompression, "oob/prefix static section")
+    }
+    let mut oob_d = result.unwrap(qpack.decoder(64, 1))
+    assert(result.unwrap(qpack.receive_encoder(mut oob_d, b"\x3f\x21\x41a\x011\x41b\x012")) == 10)
+    for bad_dyn in [
+        hex(b"0500"),
+        hex(b"0382"),
+        hex(b"030081"),
+        hex(b"030010"),
+        hex(b"038011"),
+        hex(b"020180"),
+    ] {
+        let mut out = qpack.empty_fields()
+        let mut fb: Bytes = list.new()
+        if let Error(
+            Decompression,
+        ) = qpack.decode(mut oob_d, 0, bad_dyn, 4096, mut out, mut fb) {} else {
+            fail("OOB dynamic reference accepted")
+        }
+    }
+    for bad_enc in [
+        hex(b"3f22"),
+        hex(b"01"),
+        hex(b"05"),
+        hex(b"ff2400"),
+        hex(b"8100"),
+        hex(b"5f0200"),
+        hex(b"7f6200"),
+        hex(b"416120"),
+    ] {
+        let mut ed = result.unwrap(qpack.decoder(64, 1))
+        assert(result.unwrap(qpack.receive_encoder(mut ed, b"\x3f\x21\x41a\x011\x41b\x012")) == 10)
+        if let Error(EncoderStream) = qpack.receive_encoder(mut ed, bad_enc) {} else {
+            fail("invalid encoder stream instruction accepted")
+        }
+    }
+    for bad_dec in [hex(b"84"), hex(b"00"), hex(b"02")] {
+        let mut en = result.unwrap(qpack.encoder(128, 128, 2, 4))
+        let mut ei: Bytes = list.new()
+        let mut es: Bytes = list.new()
+        let _ = result
+            .unwrap(qpack.encode(mut en, 0, flat(list_f1(f(b"x-d", b"1"))), mut ei, mut es))
+        if let Error(DecoderStream) = qpack.receive_decoder(mut en, bad_dec) {} else {
+            fail("invalid decoder stream instruction accepted")
+        }
+    }
+    for lim in [0u64, 1u64, 2u64] {
+        let mut bd = result.unwrap(qpack.decoder(64, lim))
+        let mut out = qpack.empty_fields()
+        let mut fb: Bytes = list.new()
+        let blk = b"\x02\x00\x80"
+        for s in 0u64 .. lim {
+            if let Ok(Waiting) = qpack.decode(mut bd, s * 4, blk, 4096, mut out, mut fb) {} else {
+                fail("blocked stream within limit did not wait")
+            }
+        }
+        if let Error(
+            Decompression,
+        ) = qpack.decode(mut bd, lim * 4, blk, 4096, mut out, mut fb) {} else {
+            fail("blocked stream past limit was not refused")
+        }
+        if lim > 0 {
+            if let Ok(Waiting) = qpack.decode(mut bd, 0, blk, 4096, mut out, mut fb) {} else {
+                fail("same-stream retry with matching RIC failed")
+            }
+            if let Error(
+                Decompression,
+            ) = qpack.decode(mut bd, 0, b"\x03\x00\x80", 4096, mut out, mut fb) {} else {
+                fail("same-stream retry with mismatched RIC accepted")
+            }
+        }
+    }
+
+    let mut fuzz_dec = result.unwrap(qpack.decoder(256, 4))
+    assert(result.unwrap(qpack.receive_encoder(mut fuzz_dec, b"\x3f\xe1\x01\x41x\x01y")) == 7)
+    let mut fuzz_enc = result.unwrap(qpack.encoder(256, 256, 4, 8))
+    let mut tmp_inst: Bytes = list.new()
+    let mut tmp_sec: Bytes = list.new()
+    let _ = result
+        .unwrap(qpack.encode(
+        mut fuzz_enc,
+        0,
+        flat(list_f1(f(b"x-seed", b"1"))),
+        mut tmp_inst,
+        mut tmp_sec,
+    ))
+    let mut raw: Bytes = list.with_capacity(48)
+    let mut out_fields = qpack.empty_fields()
+    let mut out_fb: Bytes = list.new()
+    for i in 0u64 .. 2500 {
+        list.clear(mut raw)
+        let n = next_word(mut rng) % 36
+        for _ in 0u64 .. n {
+            list.push(mut raw, int.truncate(next_word(mut rng)))
+        }
+        let target = i % 4
+        if target == 0 {
+            qpack.clear(mut out_fields)
+            let lim = match next_word(mut rng) % 5 {
+                0 => 0u64,
+                1 => 31u64,
+                2 => 32u64,
+                3 => 64u64,
+                _ => 4096u64,
+            }
+            let _ = qpack.decode_section(raw, 0, n, lim, mut out_fields)
+        } else if target == 1 {
+            qpack.clear(mut out_fields)
+            list.clear(mut out_fb)
+            let stream = (next_word(mut rng) % 8) * 4
+            let _ = qpack.decode(mut fuzz_dec, stream, raw, 256, mut out_fields, mut out_fb)
+            let (used, _, blocked) = qpack.decoder_usage(fuzz_dec)
+            assert(used <= 256 && blocked <= 4)
+            if blocked == 4 {
+                qpack.cancel(mut fuzz_dec, stream, mut out_fb)
+            }
+        } else if target == 2 {
+            let mut d = result.unwrap(qpack.decoder(128, 2))
+            let _ = qpack.receive_encoder(mut d, b"\x3f\x61")
+            let _ = qpack.receive_encoder(mut d, raw)
+            let (used, _, _) = qpack.decoder_usage(d)
+            assert(used <= 128)
+            let mut d1 = result.unwrap(qpack.decoder(128, 2))
+            let _ = qpack.receive_encoder(mut d1, b"\x3f\x61")
+            let mut acc: Bytes = list.new()
+            for j in 0u64 .. n {
+                list.push(mut acc, raw[j])
+                match qpack.receive_encoder(mut d1, acc) {
+                    Ok(u) => list.drop_prefix(mut acc, u),
+                    Error(_) => break,
+                }
+            }
+            let (used1, _, _) = qpack.decoder_usage(d1)
+            assert(used1 <= 128)
+        } else {
+            let mut e = result.unwrap(qpack.encoder(128, 128, 2, 4))
+            let mut ei: Bytes = list.new()
+            let mut es: Bytes = list.new()
+            let _ = result
+                .unwrap(qpack.encode(mut e, 0, flat(list_f1(f(b"x-a", b"b"))), mut ei, mut es))
+            let _ = qpack.receive_decoder(mut e, raw)
+            let mut e1 = result.unwrap(qpack.encoder(128, 128, 2, 4))
+            list.clear(mut ei)
+            list.clear(mut es)
+            let _ = result
+                .unwrap(qpack.encode(mut e1, 0, flat(list_f1(f(b"x-a", b"b"))), mut ei, mut es))
+            let mut acc: Bytes = list.new()
+            for j in 0u64 .. n {
+                list.push(mut acc, raw[j])
+                match qpack.receive_decoder(mut e1, acc) {
+                    Ok(u) => list.drop_prefix(mut acc, u),
+                    Error(_) => break,
+                }
+            }
+        }
+    }
+    Ok(())
+}

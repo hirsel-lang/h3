@@ -20,8 +20,9 @@ pub opaque type Reader {
 pub fn reader(client: bool, max_settings: u32, max_priority: u32) -> Reader {
     let settings: u64 = int.widen(max_settings)
     let priority: u64 = int.widen(max_priority)
+    let payload = order.max(order.max(settings, priority), 8u64)
     Reader(
-        buf: list.with_capacity(order.max(settings, priority) + 16),
+        buf: list.with_capacity(payload + 16),
         skip: 0,
         client: client,
         seen: false,
@@ -117,7 +118,7 @@ fn frames(mut r: Reader, extension_signal: Option[u64], mut out: List[Event]) ->
         }
         let priority = h.kind == wire.FRAME_PRIORITY_UPDATE
             || h.kind == wire.FRAME_PRIORITY_UPDATE_PUSH
-        if priority && r.client {
+        if (priority || h.kind == wire.FRAME_MAX_PUSH_ID) && r.client {
             return Error(wire.H3_FRAME_UNEXPECTED)
         }
         if h.kind == wire.FRAME_SETTINGS {
@@ -177,6 +178,9 @@ pub fn receive(
         }
         if !full {
             return Ok(())
+        }
+        if list.len(r.buf) == list.capacity(r.buf) {
+            return Error(wire.H3_FRAME_ERROR)
         }
     }
 }

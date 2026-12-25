@@ -72,7 +72,10 @@ jobs:
         hirsel.ai/h3@6/laws/reset_exchange_frees_prefix_capacity_and_allows_drain
         hirsel.ai/h3@6/laws/responses_resume_after_the_peers_connection_credit_runs_out
         hirsel.ai/h3@6/laws/reviewed_qpack
+        hirsel.ai/h3@6/laws/rfc_9114_header_smuggling_and_validation_oracle
+        hirsel.ai/h3@6/laws/rfc_9114_wire_varint_control_and_stream_fuzz_oracle
         hirsel.ai/h3@6/laws/rfc_9204_appendix_b
+        hirsel.ai/h3@6/laws/rfc_9204_qpack_differential_and_adversarial_fuzz_oracle
         hirsel.ai/h3@6/laws/seeded_peer_never_exceeds_qpack_bounds
         hirsel.ai/h3@6/laws/simultaneous_large_uploads_all_finish_under_tight_windows
         hirsel.ai/h3@6/laws/static_lookup_matches_linear_scan
@@ -92,7 +95,7 @@ jobs:
         hirsel.ai/h3_server@5/laws/wakes_for_an_unacked_reply_and_an_idle_sibling
         hirsel.ai/h3_server@5/laws/wakes_parked_members_for_packets_connections_and_shutdown
         local/h3_connection@0/laws/one_connection_is_served_without_the_server_package
-      floors: '{".": 46, "server --grant Tasks --grant Cores=2 --grant Random --grant Clock --grant Net": 13, "examples/connection --grant Random --grant Clock --grant Net": 1}'
+      floors: '{".": 49, "server --grant Tasks --grant Cores=2 --grant Random --grant Clock --grant Net": 13, "examples/connection --grant Random --grant Clock --grant Net": 1}'
 
   released-toolchain:
     uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@2539bbe784d09a2adb3938eebacefaf711d8a0f7

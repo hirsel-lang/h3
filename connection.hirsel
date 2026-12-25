@@ -721,6 +721,10 @@ pub fn respond(
     }
     // Like trailers, the caller's fields hold no pseudo-header field: :status is the only one.
     message.trailers(fields) ?=> |_| Message
+    let cl = message.content_length(fields) ?=> |_| Message
+    if status < 200 && cl != None {
+        return Error(Message)
+    }
     let _ = send_fields(mut h, mut e, k, Some(status), fields, b"", fin)?
     h.exchanges[k].sent_final = status >= 200
     h.exchanges[k].sent_fin = fin
@@ -743,6 +747,7 @@ pub fn finish_with(
         return Error(State)
     }
     message.trailers(fields) ?=> |_| Message
+    let _ = message.content_length(fields) ?=> |_| Message
     let taken = send_fields(mut h, mut e, k, Some(status), fields, body, true)?
     if taken < list.len(body) {
         let rest: Bytes = clone(list.slice(body, taken, list.len(body)))
@@ -996,8 +1001,7 @@ fn consume_headers(
                 if message.protocol(req) != None && !h.limits.enable_connect_protocol {
                     return Error(malformed)
                 }
-                h.exchanges[k]
-                    .remaining = message.content_length(message.fields(req)) ?=> |_| malformed
+                h.exchanges[k].remaining = message.request_content_length(req)
                 let end = stream.at_end(h.exchanges[k].reader)
                 if end && option.unwrap_or(h.exchanges[k].remaining, 0) != 0 {
                     return Error(malformed)
@@ -1093,6 +1097,9 @@ fn read_message(
                 return Ok(())
             },
             Headers => {
+                if let Tail = h.exchanges[k].phase {
+                    return Error(ConnectionFault(wire.H3_FRAME_UNEXPECTED))
+                }
                 if !consume_headers(mut h, mut e, k, mut buf, mut events)? {
                     return Ok(())
                 }

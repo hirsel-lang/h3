@@ -279,9 +279,18 @@ fn complete_string(
     mut i: u64,
     end: u64,
     bits: u64,
+    h: u8,
+    max: u64,
 ) -> Result[bool, QpackError] noalloc {
+    if i >= end {
+        return Ok(false)
+    }
+    let huffman = input[i] & h != 0
     let Some(len) = prefixed(input, mut i, end, bits)? else {
         return Ok(false)
+    }
+    if (!huffman && len > max) || (huffman && len > 0 && (len - 1) / 4 >= max) {
+        return Error(EncoderStream)
     }
     if len > end - i {
         return Ok(false)
@@ -360,7 +369,7 @@ pub fn receive_encoder(mut d: Decoder, input: Bytes) -> Result[u64, QpackError] 
             append_name(d.table, is_static, absolute, mut data) ?=> |_| EncoderStream
         } else {
             let mut stop = i
-            if !complete_string(input, mut stop, end, 5)? {
+            if !complete_string(input, mut stop, end, 5, 0x20, room)? {
                 return Ok(at)
             }
             insert_string(input, mut i, stop, 5, 0x20, room, mut data)?
@@ -370,7 +379,7 @@ pub fn receive_encoder(mut d: Decoder, input: Bytes) -> Result[u64, QpackError] 
             return Error(EncoderStream)
         }
         let mut stop = i
-        if !complete_string(input, mut stop, end, 7)? {
+        if !complete_string(input, mut stop, end, 7, 0x80, room - name_end)? {
             return Ok(at)
         }
         insert_string(input, mut i, stop, 7, 0x80, room - name_end, mut data)?

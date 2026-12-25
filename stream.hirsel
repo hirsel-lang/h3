@@ -308,6 +308,10 @@ pub fn next(
             r.section = Some(take held)
             return Ok(Pending)
         } else if kind == wire.FRAME_DATA {
+            let buffered: u64 = int.widen(r.head.have) - int.widen(r.head.pos)
+            if r.ended && length > buffered {
+                return Error(ConnectionFault(wire.H3_FRAME_ERROR))
+            }
             r.data = length
             return Ok(Data(length))
         } else {

@@ -164,8 +164,16 @@ fn plain_value(value: Bytes) -> bool noalloc {
     true
 }
 
-/// Whether name is a nonempty lowercase token and value a field value.
+/// Whether name is a nonempty lowercase token and value a field value (RFC 9110 §5.5).
 fn allowed(name: Bytes, value: Bytes) -> bool noalloc {
+    let n = list.len(value)
+    if n > 0 {
+        let first = value[0]
+        let last = value[n - 1]
+        if first == b' ' || first == b'\t' || last == b' ' || last == b'\t' {
+            return false
+        }
+    }
     let named = plain_name(name)
     if named && plain_value(value) {
         return true
@@ -207,7 +215,30 @@ pkg type RequestHead {
     scheme: Option[u64],
     authority: Option[u64],
     path: Option[u64],
-    protocol: Option[u64]
+    protocol: Option[u64],
+    content_length: Option[u64]
+}
+
+pkg fn request_content_length(r: Request) -> Option[u64] noalloc {
+    r.head.content_length
+}
+
+fn has_port(authority: Bytes) -> bool noalloc {
+    let mut i = list.len(authority)
+    let mut digits = 0u64
+    while i > 0 && authority[i - 1] >= b'0' && authority[i - 1] <= b'9' {
+        i -= 1
+        digits += 1
+    }
+    if digits == 0 || digits > 5 || i < 2 || authority[i - 1] != b':' {
+        return false
+    }
+    let mut port = 0u64
+    for j in i .. list.len(authority) {
+        let d: u64 = int.widen(authority[j] - b'0')
+        port = port * 10 + d
+    }
+    port <= 65535
 }
 
 fn set_once(
@@ -349,7 +380,7 @@ pkg fn request_head(fields: qpack.Fields, valid: u64) -> Result[RequestHead, Mes
     }
     validate_target(fields, m, scheme, path)?
     if qpack.value(fields, m) == string.as_bytes("CONNECT") {
-        if authority == None {
+        let Some(auth) = authority else {
             return Error(Malformed)
         }
         if let Some(p) = protocol {
@@ -360,13 +391,14 @@ pkg fn request_head(fields: qpack.Fields, valid: u64) -> Result[RequestHead, Mes
                 && qpack.value(fields, p) != string.as_bytes("webtransport-h3") {
                 return Error(UnsupportedConnect)
             }
-        } else if path != None || scheme != None {
+        } else if path != None || scheme != None || !has_port(qpack.value(fields, auth)) {
             return Error(Malformed)
         }
     } else if protocol != None || scheme == None || path == None {
         return Error(Malformed)
     }
     validate_authority(fields, count, scheme, authority)?
+    let length = content_length(fields)?
     Ok(RequestHead(
         count: count,
         method: m,
@@ -374,6 +406,7 @@ pkg fn request_head(fields: qpack.Fields, valid: u64) -> Result[RequestHead, Mes
         authority: authority,
         path: path,
         protocol: protocol,
+        content_length: length,
     ))
 }
 
@@ -420,6 +453,10 @@ pkg fn take_marked_response(
     if status < 100 || status > 599 || status == 101 {
         return Error(Malformed)
     }
+    let length = content_length(fields)?
+    if status < 200 && length != None {
+        return Error(Malformed)
+    }
     Ok(Response(status: status, fields: take fields))
 }
 
@@ -438,8 +475,15 @@ pub fn content_length(fields: qpack.Fields) -> Result[Option[u64], MessageError]
             continue
         }
         let value = qpack.value(fields, k)
-        let mut i = 0u64
         let end = list.len(value)
+        if end == 0
+            || value[0] == b' '
+            || value[0] == b'\t'
+            || value[end - 1] == b' '
+            || value[end - 1] == b'\t' {
+            return Error(Malformed)
+        }
+        let mut i = 0u64
         loop {
             while i < end && (value[i] == b' ' || value[i] == b'\t') {
                 i += 1
