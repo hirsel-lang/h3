@@ -100,7 +100,8 @@ fn fits_outbox(out: Outbox, n: u64) -> bool noalloc {
 
 type Preface {
     id: quic.StreamId,
-    data: Bytes
+    bytes: Inline[u8, 8],
+    have: u8
 }
 
 pub opaque type Connection {
@@ -404,6 +405,9 @@ fn exchange(id: quic.StreamId) -> Exchange {
 }
 
 fn find(h: Connection, id: quic.StreamId) -> Option[u64] noalloc {
+    if list.is_empty(h.exchanges) {
+        return None
+    }
     option.copied(map.get(h.exchange_slots, id))
 }
 
@@ -472,11 +476,13 @@ fn update_priority(
 
 fn start_exchange(mut h: Connection, id: quic.StreamId) {
     let mut x = exchange(id)
-    let quic.StreamId(n) = id
-    if let Some(i) = early_update(h, n) {
-        let (_, p) = list.remove(mut h.updates, i)
-        x.priority = Some(p)
-        x.priority_updated = true
+    if !list.is_empty(h.updates) {
+        let quic.StreamId(n) = id
+        if let Some(i) = early_update(h, n) {
+            let (_, p) = list.swap_remove(mut h.updates, i)
+            x.priority = Some(p)
+            x.priority_updated = true
+        }
     }
     map.insert(mut h.exchange_slots, id, list.len(h.exchanges))
     list.push(mut h.exchanges, take x)
@@ -632,7 +638,9 @@ fn send_fields(
             return Error(error)
         }
     }
-    let _ = send_feedback(mut h, mut e)
+    if !list.is_empty(h.feedback) {
+        let _ = send_feedback(mut h, mut e)
+    }
     let cap = spare_limit(h.limits)
     let head = list.slice(h.frame, at, list.len(h.frame))
     let sent = send_exchange_joined(
@@ -1345,36 +1353,129 @@ fn qpack_decoder_readable(
     Ok(())
 }
 
+fn apply_control_event(
+    mut h: Connection,
+    mut e: quic.Endpoint,
+    ev: control.Event,
+    mut events: List[Event],
+) -> Result[(), u64] {
+    match ev {
+        Settings(s) => on_settings(mut h, s)?,
+        PriorityUpdate(n, p) => update_priority(mut h, mut e, n, p)?,
+        Goaway(n) => {
+            h.peer_goaway = Some(n)
+            list.push(mut events, Goaway(n))
+            if h.client {
+                let mut k = 0u64
+                while k < list.len(h.exchanges) {
+                    let quic.StreamId(s) = h.exchanges[k].id
+                    if s >= n {
+                        cancel_exchange(mut h, mut e, k, wire.H3_REQUEST_REJECTED, mut events)?
+                    } else {
+                        k += 1
+                    }
+                }
+            }
+        },
+    }
+    Ok(())
+}
+
 fn read_control(
     mut h: Connection,
     mut e: quic.Endpoint,
     id: quic.StreamId,
     mut events: List[Event],
 ) -> Result[(), u64] {
-    let mut received: List[control.Event] = list.new()
-    control.receive(mut h.control, mut e, h.handle, id, None, mut received)?
-    for ev in received {
-        match ev {
-            Settings(s) => on_settings(mut h, s)?,
-            PriorityUpdate(n, p) => update_priority(mut h, mut e, n, p)?,
-            Goaway(n) => {
-                h.peer_goaway = Some(n)
-                list.push(mut events, Goaway(n))
-                if h.client {
-                    let mut k = 0u64
-                    while k < list.len(h.exchanges) {
-                        let quic.StreamId(s) = h.exchanges[k].id
-                        if s >= n {
-                            cancel_exchange(mut h, mut e, k, wire.H3_REQUEST_REJECTED, mut events)?
-                        } else {
-                            k += 1
-                        }
-                    }
-                }
-            },
+    let mut first: Option[control.Event] = None
+    let mut rest: Option[List[control.Event]] = None
+    control.receive_batch(mut h.control, mut e, h.handle, id, None, mut first, mut rest)?
+    if let Some(ev0) = first {
+        apply_control_event(mut h, mut e, ev0, mut events)?
+    } else {
+        return Ok(())
+    }
+    if let Some(more) = rest {
+        for ev in more {
+            apply_control_event(mut h, mut e, ev, mut events)?
         }
     }
     Ok(())
+}
+
+fn pull_preface(
+    mut e: quic.Endpoint,
+    c: quic.ConnectionHandle,
+    id: quic.StreamId,
+    mut p: Preface,
+    mut scratch: Bytes,
+) -> stream.Pull {
+    if list.capacity(scratch) < 8 {
+        list.reserve(mut scratch, 8)
+    }
+    loop {
+        let have: u64 = int.widen(p.have)
+        let need = if have == 0 {
+            1u64
+        } else {
+            quic.codec.varint_wire_len(p.bytes[0])
+        }
+        if have > 0 && have == need {
+            let mut at = 0u64
+            return match wire.read_varint(bytebuf.view_inline(p.bytes, 0, have), mut at, have) {
+                Some(v) => Got(v),
+                None => Ended,
+            }
+        }
+        list.clear(mut scratch)
+        let fin = match quic.read_at_most(mut e, c, id, need - have, mut scratch) {
+            Ok(fin) => fin,
+            Error(_) => return Ended,
+        }
+        let got = list.len(scratch)
+        if got == 0 {
+            return if fin {
+                Ended
+            } else {
+                More
+            }
+        }
+        if have == 0 && scratch[0] < 0x40 {
+            return Got(int.widen(scratch[0]))
+        }
+        for j in 0u64 .. got {
+            p.bytes[have + j] = scratch[j]
+        }
+        let next_have = have + got
+        p.have = int.narrow(next_have)
+        if have > 0 && next_have == need {
+            let mut at = 0u64
+            return match wire.read_varint(
+                bytebuf.view_inline(p.bytes, 0, next_have),
+                mut at,
+                next_have,
+            ) {
+                Some(v) => Got(v),
+                None => Ended,
+            }
+        }
+    }
+}
+
+fn dispatch_critical(
+    mut h: Connection,
+    mut e: quic.Endpoint,
+    id: quic.StreamId,
+    kind: u64,
+    mut events: List[Event],
+) -> Result[(), u64] {
+    if kind == wire.STREAM_CONTROL {
+        read_control(mut h, mut e, id, mut events)
+    } else if kind == wire.STREAM_QPACK_ENCODER {
+        qpack_encoder_readable(mut h, mut e, id, mut events)
+    } else {
+        qpack_decoder_readable(mut h, mut e, id)
+    }
 }
 
 fn read_uni(
@@ -1383,32 +1484,26 @@ fn read_uni(
     id: quic.StreamId,
     mut events: List[Event],
 ) -> Result[(), u64] {
+    if let Some(kind) = control.critical(h.peer_streams, id) {
+        return dispatch_critical(mut h, mut e, id, kind, mut events)
+    }
     for i in 0u64 .. list.len(h.prefaces) {
         if h.prefaces[i].id == id {
-            match stream.pull_varint(mut e, h.handle, id, mut h.prefaces[i].data) {
+            match pull_preface(mut e, h.handle, id, mut h.prefaces[i], mut h.frame) {
                 Got(kind) => {
-                    let _ = list.remove(mut h.prefaces, i)
+                    let _ = list.swap_remove(mut h.prefaces, i)
                     if !control.accept(mut h.peer_streams, h.client, id, kind)? {
                         let _ = quic.stop(mut e, h.handle, id, wire.H3_STREAM_CREATION_ERROR)
                         return Ok(())
                     }
-                    break
+                    return dispatch_critical(mut h, mut e, id, kind, mut events)
                 },
                 More => return Ok(()),
                 Ended => {
-                    let _ = list.remove(mut h.prefaces, i)
+                    let _ = list.swap_remove(mut h.prefaces, i)
                     return Ok(())
                 },
             }
-        }
-    }
-    if let Some(kind) = control.critical(h.peer_streams, id) {
-        if kind == wire.STREAM_CONTROL {
-            read_control(mut h, mut e, id, mut events)?
-        } else if kind == wire.STREAM_QPACK_ENCODER {
-            qpack_encoder_readable(mut h, mut e, id, mut events)?
-        } else {
-            qpack_decoder_readable(mut h, mut e, id)?
         }
     }
     Ok(())
@@ -1426,15 +1521,17 @@ fn is_local_critical(h: Connection, id: quic.StreamId) -> bool noalloc {
 fn opened(mut h: Connection, mut e: quic.Endpoint, id: quic.StreamId) -> Result[(), u64] {
     let quic.StreamId(n) = id
     if n & 2 != 0 {
-        list.push(mut h.prefaces, Preface(id: id, data: list.with_capacity(8)))
+        list.push(mut h.prefaces, Preface(id: id, bytes: [0; 8], have: 0))
     } else if h.client {
         return Error(wire.H3_STREAM_CREATION_ERROR)
     } else {
         h.next_peer_request = order.max(h.next_peer_request, n + 4)
         if let Some(limit) = h.local_goaway {
             if n >= limit {
-                if let Some(i) = early_update(h, n) {
-                    let _ = list.remove(mut h.updates, i)
+                if !list.is_empty(h.updates) {
+                    if let Some(i) = early_update(h, n) {
+                        let _ = list.swap_remove(mut h.updates, i)
+                    }
                 }
                 stream.refuse(mut e, h.handle, id, wire.H3_REQUEST_REJECTED)
                 return cancel_qpack(mut h, mut e, id)
@@ -1470,10 +1567,13 @@ fn aborted(
     if let Some(k) = find(h, id) {
         cancel_exchange(mut h, mut e, k, code, mut events)?
     } else {
-        for i in 0u64 .. list.len(h.prefaces) {
-            if h.prefaces[i].id == id {
-                let _ = list.remove(mut h.prefaces, i)
-                break
+        let quic.StreamId(n) = id
+        if n & 2 != 0 {
+            for i in 0u64 .. list.len(h.prefaces) {
+                if h.prefaces[i].id == id {
+                    let _ = list.swap_remove(mut h.prefaces, i)
+                    break
+                }
             }
         }
     }

@@ -91,74 +91,217 @@ fn read_event(
     Ok(Some(Goaway(id)))
 }
 
+fn consume_buf(mut buf: Bytes, pos: u64) noalloc {
+    if pos == list.len(buf) {
+        list.clear(mut buf)
+    } else if pos > 0 {
+        list.drop_prefix(mut buf, pos)
+    }
+}
+
 fn frames(mut r: Reader, extension_signal: Option[u64], mut out: List[Event]) -> Result[(), u64] {
+    let total = list.len(r.buf)
+    if total == 0 {
+        return Ok(())
+    }
+    let mut pos = 0u64
+    let mut outcome: Result[(), u64] = Ok(())
     loop {
-        let avail = list.len(r.buf)
+        let avail = total - pos
         if r.skip > 0 {
             let n = order.min(r.skip, avail)
-            list.drop_prefix(mut r.buf, n)
+            pos += n
             r.skip -= n
             if r.skip > 0 {
-                return Ok(())
+                break
             }
             continue
         }
-        let Some(h) = wire.read_head(r.buf, 0, avail) else {
-            return Ok(())
+        if avail == 0 {
+            break
+        }
+        let Some(h) = wire.read_head(r.buf, pos, total) else {
+            break
         }
         if !r.seen && h.kind != wire.FRAME_SETTINGS {
-            return Error(wire.H3_MISSING_SETTINGS)
+            outcome = Error(wire.H3_MISSING_SETTINGS)
+            break
         }
         if h.kind == wire.FRAME_HEADERS
             || h.kind == wire.FRAME_DATA
             || h.kind == wire.FRAME_PUSH_PROMISE
             || wire.reserved_frame(h.kind)
             || extension_signal == Some(h.kind) {
-            return Error(wire.H3_FRAME_UNEXPECTED)
+            outcome = Error(wire.H3_FRAME_UNEXPECTED)
+            break
         }
         let priority = h.kind == wire.FRAME_PRIORITY_UPDATE
             || h.kind == wire.FRAME_PRIORITY_UPDATE_PUSH
         if (priority || h.kind == wire.FRAME_MAX_PUSH_ID) && r.client {
-            return Error(wire.H3_FRAME_UNEXPECTED)
+            outcome = Error(wire.H3_FRAME_UNEXPECTED)
+            break
         }
         if h.kind == wire.FRAME_SETTINGS {
             if r.seen {
-                return Error(wire.H3_FRAME_UNEXPECTED)
+                outcome = Error(wire.H3_FRAME_UNEXPECTED)
+                break
             }
             if h.len > r.max_settings {
-                return Error(wire.H3_EXCESSIVE_LOAD)
+                outcome = Error(wire.H3_EXCESSIVE_LOAD)
+                break
             }
         } else if priority {
             if h.len > r.max_priority {
-                return Error(wire.H3_EXCESSIVE_LOAD)
+                outcome = Error(wire.H3_EXCESSIVE_LOAD)
+                break
             }
         } else if h.kind == wire.FRAME_GOAWAY
             || h.kind == wire.FRAME_MAX_PUSH_ID
             || h.kind == wire.FRAME_CANCEL_PUSH {
             if h.len > 8 {
-                return Error(wire.H3_FRAME_ERROR)
+                outcome = Error(wire.H3_FRAME_ERROR)
+                break
             }
         } else {
-            list.drop_prefix(mut r.buf, h.head)
+            pos += h.head
             r.skip = h.len
             continue
         }
         if avail < h.head + h.len {
-            return Ok(())
+            break
         }
-        let end = h.head + h.len
-        let parsed = read_event(r.client, r.goaway, mut r.max_push_id, h.kind, r.buf, h.head, end)
-        list.drop_prefix(mut r.buf, end)
-        if let Some(take event) = (take parsed)? {
-            if h.kind == wire.FRAME_SETTINGS {
-                r.seen = true
-            }
-            if let Goaway(id) = event {
-                r.goaway = Some(id)
-            }
-            list.push(mut out, take event)
+        let start = pos + h.head
+        let end = start + h.len
+        let parsed = read_event(r.client, r.goaway, mut r.max_push_id, h.kind, r.buf, start, end)
+        pos = end
+        match take parsed {
+            Ok(Some(take event)) => {
+                if h.kind == wire.FRAME_SETTINGS {
+                    r.seen = true
+                }
+                if let Goaway(id) = event {
+                    r.goaway = Some(id)
+                }
+                list.push(mut out, take event)
+            },
+            Ok(None) => (),
+            Error(code) => {
+                outcome = Error(code)
+                break
+            },
         }
     }
+    consume_buf(mut r.buf, pos)
+    outcome
+}
+
+fn frames_batch(
+    mut r: Reader,
+    extension_signal: Option[u64],
+    mut first: Option[Event],
+    mut rest: Option[List[Event]],
+) -> Result[(), u64] {
+    let total = list.len(r.buf)
+    if total == 0 {
+        return Ok(())
+    }
+    let mut pos = 0u64
+    let mut outcome: Result[(), u64] = Ok(())
+    loop {
+        let avail = total - pos
+        if r.skip > 0 {
+            let n = order.min(r.skip, avail)
+            pos += n
+            r.skip -= n
+            if r.skip > 0 {
+                break
+            }
+            continue
+        }
+        if avail == 0 {
+            break
+        }
+        let Some(h) = wire.read_head(r.buf, pos, total) else {
+            break
+        }
+        if !r.seen && h.kind != wire.FRAME_SETTINGS {
+            outcome = Error(wire.H3_MISSING_SETTINGS)
+            break
+        }
+        if h.kind == wire.FRAME_HEADERS
+            || h.kind == wire.FRAME_DATA
+            || h.kind == wire.FRAME_PUSH_PROMISE
+            || wire.reserved_frame(h.kind)
+            || extension_signal == Some(h.kind) {
+            outcome = Error(wire.H3_FRAME_UNEXPECTED)
+            break
+        }
+        let priority = h.kind == wire.FRAME_PRIORITY_UPDATE
+            || h.kind == wire.FRAME_PRIORITY_UPDATE_PUSH
+        if (priority || h.kind == wire.FRAME_MAX_PUSH_ID) && r.client {
+            outcome = Error(wire.H3_FRAME_UNEXPECTED)
+            break
+        }
+        if h.kind == wire.FRAME_SETTINGS {
+            if r.seen {
+                outcome = Error(wire.H3_FRAME_UNEXPECTED)
+                break
+            }
+            if h.len > r.max_settings {
+                outcome = Error(wire.H3_EXCESSIVE_LOAD)
+                break
+            }
+        } else if priority {
+            if h.len > r.max_priority {
+                outcome = Error(wire.H3_EXCESSIVE_LOAD)
+                break
+            }
+        } else if h.kind == wire.FRAME_GOAWAY
+            || h.kind == wire.FRAME_MAX_PUSH_ID
+            || h.kind == wire.FRAME_CANCEL_PUSH {
+            if h.len > 8 {
+                outcome = Error(wire.H3_FRAME_ERROR)
+                break
+            }
+        } else {
+            pos += h.head
+            r.skip = h.len
+            continue
+        }
+        if avail < h.head + h.len {
+            break
+        }
+        let start = pos + h.head
+        let end = start + h.len
+        let parsed = read_event(r.client, r.goaway, mut r.max_push_id, h.kind, r.buf, start, end)
+        pos = end
+        match take parsed {
+            Ok(Some(take event)) => {
+                if h.kind == wire.FRAME_SETTINGS {
+                    r.seen = true
+                }
+                if let Goaway(id) = event {
+                    r.goaway = Some(id)
+                }
+                if option.is_none(first) {
+                    first = Some(take event)
+                } else if let Some(mut kept) = rest {
+                    list.push(mut kept, take event)
+                } else {
+                    let mut list_buf: List[Event] = list.with_capacity(8)
+                    list.push(mut list_buf, take event)
+                    rest = Some(take list_buf)
+                }
+            },
+            Ok(None) => (),
+            Error(code) => {
+                outcome = Error(code)
+                break
+            },
+        }
+    }
+    consume_buf(mut r.buf, pos)
+    outcome
 }
 
 pub fn receive(
@@ -172,7 +315,36 @@ pub fn receive(
     loop {
         let ended = stream.read_more(mut e, c, id, mut r.buf) ?=> |_| wire.H3_CLOSED_CRITICAL_STREAM
         let full = list.len(r.buf) == list.capacity(r.buf)
-        frames(mut r, extension_signal, mut out)?
+        if !list.is_empty(r.buf) {
+            frames(mut r, extension_signal, mut out)?
+        }
+        if ended {
+            return Error(wire.H3_CLOSED_CRITICAL_STREAM)
+        }
+        if !full {
+            return Ok(())
+        }
+        if list.len(r.buf) == list.capacity(r.buf) {
+            return Error(wire.H3_FRAME_ERROR)
+        }
+    }
+}
+
+pkg fn receive_batch(
+    mut r: Reader,
+    mut e: quic.Endpoint,
+    c: quic.ConnectionHandle,
+    id: quic.StreamId,
+    extension_signal: Option[u64],
+    mut first: Option[Event],
+    mut rest: Option[List[Event]],
+) -> Result[(), u64] {
+    loop {
+        let ended = stream.read_more(mut e, c, id, mut r.buf) ?=> |_| wire.H3_CLOSED_CRITICAL_STREAM
+        let full = list.len(r.buf) == list.capacity(r.buf)
+        if !list.is_empty(r.buf) {
+            frames_batch(mut r, extension_signal, mut first, mut rest)?
+        }
         if ended {
             return Error(wire.H3_CLOSED_CRITICAL_STREAM)
         }

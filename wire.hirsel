@@ -168,7 +168,7 @@ pub fn read_settings(input: Bytes, at: u64, end: u64) -> Result[Settings, u64] {
     let mut reader = bitpack.cursor(input, at, end) ?=> |_| H3_FRAME_ERROR
     let mut pairs: List[(u64, u64)] = list.new()
     let mut low = 0u64
-    let mut high: std.set.Set[u64] = std.set.new()
+    let mut high: Option[std.set.Set[u64]] = None
     while bitpack.position(reader) < end {
         let id = quic.codec.take_varint(mut reader) ?=> |_| H3_FRAME_ERROR
         let value = quic.codec.take_varint(mut reader) ?=> |_| H3_FRAME_ERROR
@@ -181,8 +181,16 @@ pub fn read_settings(input: Bytes, at: u64, end: u64) -> Result[Settings, u64] {
                 return Error(H3_SETTINGS_ERROR)
             }
             low |= bit
-        } else if !std.set.insert(mut high, id) {
-            return Error(H3_SETTINGS_ERROR)
+        } else {
+            let mut set = match replace(mut high, None) {
+                Some(take s) => s,
+                None => std.set.new(),
+            }
+            let fresh = std.set.insert(mut set, id)
+            high = Some(take set)
+            if !fresh {
+                return Error(H3_SETTINGS_ERROR)
+            }
         }
         list.push(mut pairs, (id, value))
     }
