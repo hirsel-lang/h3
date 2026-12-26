@@ -417,7 +417,6 @@ pub fn insert_count_increment(n: u64, mut feedback: Bytes) {
 const NO_SLOT: u64 = 0xffffffffffffffffu64
 
 type PendingNode {
-    stream: u64,
     oldest: u64,
     required: u64,
     stream_prev: u64,
@@ -446,6 +445,8 @@ pub opaque type Encoder {
     nodes: List[PendingNode],
     free_node: u64,
     all_head: u64,
+    min_oldest: u64,
+    min_oldest_count: u64,
     streams: List[StreamPending],
     free_stream: u64,
     stream_map: Map[u64, u64],
@@ -474,6 +475,8 @@ pub fn encoder(
         nodes: list.new(),
         free_node: NO_SLOT,
         all_head: NO_SLOT,
+        min_oldest: NO_SLOT,
+        min_oldest_count: 0,
         streams: list.new(),
         free_stream: NO_SLOT,
         stream_map: map.new(),
@@ -494,7 +497,33 @@ fn unblock_slot(mut e: Encoder, slot: u64) noalloc {
     }
 }
 
+fn advance_known(mut e: Encoder, known: u64) noalloc {
+    if known <= e.peer_known {
+        return
+    }
+    e.peer_known = known
+    let mut i = 0u64
+    while i < list.len(e.blocking) {
+        let slot = e.blocking[i]
+        if e.streams[slot].max_required <= e.peer_known {
+            unblock_slot(mut e, slot)
+        } else {
+            i += 1
+        }
+    }
+}
+
+fn track_oldest(mut e: Encoder, oldest: u64) noalloc {
+    if oldest < e.min_oldest {
+        e.min_oldest = oldest
+        e.min_oldest_count = 1
+    } else if oldest == e.min_oldest {
+        e.min_oldest_count += 1
+    }
+}
+
 fn free_pending_node(mut e: Encoder, idx: u64) noalloc {
+    let oldest = e.nodes[idx].oldest
     let prev = e.nodes[idx].all_prev
     let next = e.nodes[idx].all_next
     if prev != NO_SLOT {
@@ -511,6 +540,18 @@ fn free_pending_node(mut e: Encoder, idx: u64) noalloc {
     e.nodes[idx].stream_next = NO_SLOT
     e.free_node = idx
     e.pending_count -= 1
+    if oldest == e.min_oldest {
+        e.min_oldest_count -= 1
+        if e.min_oldest_count == 0 {
+            e.min_oldest = NO_SLOT
+            let mut cur = e.all_head
+            while cur != NO_SLOT {
+                let candidate = e.nodes[cur].oldest
+                track_oldest(mut e, candidate)
+                cur = e.nodes[cur].all_next
+            }
+        }
+    }
 }
 
 fn free_stream_slot(mut e: Encoder, slot: u64) noalloc {
@@ -565,7 +606,6 @@ fn push_pending(mut e: Encoder, stream: u64, oldest: u64, required: u64) {
     let old_tail = e.streams[slot].tail
     let old_all = e.all_head
     let node = PendingNode(
-        stream: stream,
         oldest: oldest,
         required: required,
         stream_prev: old_tail,
@@ -587,6 +627,7 @@ fn push_pending(mut e: Encoder, stream: u64, oldest: u64, required: u64) {
         e.nodes[old_all].all_prev = idx
     }
     e.all_head = idx
+    track_oldest(mut e, oldest)
     if old_tail != NO_SLOT {
         e.nodes[old_tail].stream_next = idx
     } else {
@@ -604,28 +645,17 @@ fn push_pending(mut e: Encoder, stream: u64, oldest: u64, required: u64) {
     }
 }
 
-fn can_block(mut e: Encoder, stream: u64) -> bool noalloc {
+fn can_block(e: Encoder, stream: u64) -> bool noalloc {
     if e.blocked_limit == 0 {
         return false
-    }
-    if let Some(slot) = option.copied(map.get(e.stream_map, stream)) {
-        if e.streams[slot].max_required > e.peer_known {
-            return true
-        }
     }
     if list.len(e.blocking) < e.blocked_limit {
         return true
     }
-    let mut i = 0u64
-    while i < list.len(e.blocking) {
-        let slot = e.blocking[i]
-        if e.streams[slot].max_required <= e.peer_known {
-            unblock_slot(mut e, slot)
-        } else {
-            i += 1
-        }
+    if let Some(slot) = option.copied(map.get(e.stream_map, stream)) {
+        return e.streams[slot].blocking_pos != NO_SLOT
     }
-    list.len(e.blocking) < e.blocked_limit
+    false
 }
 
 fn write_insert(
@@ -712,14 +742,7 @@ fn index_newest(mut e: Encoder, name_hash: u64, field_hash: u64) {
 
 /// The oldest reference pins itself and every newer entry in this FIFO table.
 fn protected_insert(e: Encoder) -> u64 noalloc {
-    let mut oldest = e.peer_known
-    let mut cur = e.all_head
-    let first = e.table.inserts - e.table.len
-    while cur != NO_SLOT && oldest > first {
-        oldest = order.min(oldest, e.nodes[cur].oldest)
-        cur = e.nodes[cur].all_next
-    }
-    oldest
+    order.min(e.peer_known, e.min_oldest)
 }
 
 fn fits_after_eviction(t: Table, capacity: u64, size: u64, protected: u64) -> bool noalloc {
@@ -803,7 +826,12 @@ pkg fn encode_headed(
     let mut lines = Lines(oldest: wire.MAX_VARINT, required: 0)
     let base = e.table.inserts
     let dynamic = e.capacity >= FIELD_OVERHEAD
-    let blocking = dynamic && can_block(mut e, stream)
+    let blocking = dynamic && can_block(e, stream)
+    let pins = if dynamic {
+        pinned(e)
+    } else {
+        None
+    }
     if let Some(n) = status {
         let digits = status_digits(n)
         let name = string.as_bytes(":status")
@@ -812,7 +840,6 @@ pkg fn encode_headed(
         if !dynamic || known.0 != None {
             write_matched_field(name, value, known, false, mut out)
         } else {
-            let pins = pinned(e)
             encode_line(
                 mut e,
                 base,
@@ -826,11 +853,6 @@ pkg fn encode_headed(
                 mut out,
             )?
         }
-    }
-    let pins = if dynamic {
-        pinned(e)
-    } else {
-        None
     }
     for i in 0u64 .. count(fields) {
         encode_line(
@@ -993,12 +1015,12 @@ pub fn receive_decoder(mut e: Encoder, input: Bytes) -> Result[u64, QpackError] 
                 e.streams[slot].tail = NO_SLOT
             }
             free_pending_node(mut e, idx)
-            e.peer_known = order.max(e.peer_known, required)
             if e.streams[slot].head == NO_SLOT {
                 free_stream_slot(mut e, slot)
             } else {
                 refresh_stream_max(mut e, slot)
             }
+            advance_known(mut e, required)
         } else if b & 0x40 != 0 {
             if let Some(slot) = option.copied(map.get(e.stream_map, n)) {
                 let mut cur = e.streams[slot].head
@@ -1013,7 +1035,8 @@ pub fn receive_decoder(mut e: Encoder, input: Bytes) -> Result[u64, QpackError] 
             if n == 0 || n > e.table.inserts - e.peer_known {
                 return Error(DecoderStream)
             }
-            e.peer_known += n
+            let known = e.peer_known + n
+            advance_known(mut e, known)
         }
         at = i
     }
