@@ -319,13 +319,13 @@ pub fn main(
     let (
         take socket,
         local,
-    ) = result
-        .unwrap(host.udp_bind(
+    ) = result.unwrap(host.udp_bind(
         n,
         std.net.localhost(0),
         UdpOptions(
             slots: 64,
-            slot_bytes: 1536,
+            // A receive slot includes 256 metadata bytes in addition to the 1452-byte MTU.
+            slot_bytes: 2048,
             recv_bytes: 0,
             send_bytes: 0,
             busy_poll_us: 0,

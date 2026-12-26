@@ -1,4 +1,4 @@
-# HTTP/3 against stock aioquic peers, on every change to Hirsel source.
+# HTTP/3 against stock aioquic and h3spec peers, on every change to Hirsel source.
 name: Interop
 on:
   push:
@@ -49,3 +49,13 @@ jobs:
         run: >-
           "$RUNNER_TEMP/dynamic/bin/python" interop.py --require-dynamic
           --endpoint "$RUNNER_TEMP/h3-interop" --certs "$RUNNER_TEMP/certs"
+      - name: HTTP/3 GET responses against h3spec 0.1.15
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o h3spec \
+            https://github.com/kazu-yamamoto/h3spec/releases/download/v0.1.15/h3spec-linux-x86_64
+          echo 'c3c5f497153f4ba81f82023791ba7f9a4bc46d4141211e614196f141c5996830  h3spec' | sha256sum -c -
+          chmod +x h3spec
+          test "$(./h3spec -v)" = 'h3spec 0.1.15'
+          "$RUNNER_TEMP/venv/bin/python" "$GITHUB_WORKSPACE/interop.py" --h3spec "$RUNNER_TEMP/h3spec" \
+            --endpoint "$RUNNER_TEMP/h3-interop" --certs "$RUNNER_TEMP/certs"

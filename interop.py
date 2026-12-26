@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""HTTP/3 against aioquic at both pinned versions, in both roles.
+"""HTTP/3 against aioquic in both roles, or against the h3spec client.
 
 Each side sends requests whose fields are static table entries, repeated custom fields and
 values longer than the dynamic table, with a body larger than the receiver's flow control
@@ -18,14 +18,19 @@ zero-capacity decoder Hirsel must send only static references and literals.
 Certificates are checked throughout. aioquic trusts only an authority made for this run, and
 Hirsel pins the leaf that authority issued. A second authority and a wrong pin are refused.
 
-Usage: interop.py --endpoint BINARY --certs DIR [--require-dynamic]
+With --h3spec, run the two HTTP/3 cases that require a successful GET response.
+The same client must also reject the server when given the other authority.
+
+Usage: interop.py --endpoint BINARY --certs DIR [--require-dynamic | --h3spec BINARY]
 DIR is the directory the endpoint was built to read.
 """
 import argparse
 import asyncio
 import datetime
 import hashlib
+import ipaddress
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from aioquic.asyncio import QuicConnectionProtocol, connect, serve
@@ -115,7 +120,8 @@ def issue(name, issuer=None):
         .add_extension(x509.BasicConstraints(ca=signer is None, path_length=None), critical=True)
     )
     if signer:
-        builder = builder.add_extension(x509.SubjectAlternativeName([x509.DNSName('localhost')]), critical=False)
+        names = [x509.DNSName('localhost'), x509.IPAddress(ipaddress.ip_address('127.0.0.1'))]
+        builder = builder.add_extension(x509.SubjectAlternativeName(names), critical=False)
     return builder.sign(signer_key, hashes.SHA256()), key
 
 
@@ -228,10 +234,10 @@ def check_dynamic(who, http, require_dynamic):
             f'{who}: Hirsel dynamic={http.received_dynamic} with peer capacity {capacity}')
 
 
-async def start(*argv):
+async def start(*argv, env=None):
     return await asyncio.create_subprocess_exec(
         *map(str, argv), stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT, limit=1 << 20)
+        stderr=asyncio.subprocess.STDOUT, limit=1 << 20, env=env)
 
 
 async def stop(child):
@@ -240,13 +246,52 @@ async def stop(child):
     await child.wait()
 
 
-async def hirsel_server(args, authority, other):
-    child = await start(args.endpoint, 'server')
+@asynccontextmanager
+async def server_port(endpoint):
+    child = await start(endpoint, 'server')
     try:
         line = (await child.stdout.readline()).decode().split()
         require(len(line) == 2 and line[0] == 'bound', f'the endpoint printed {line}')
-        port = int(line[1])
+        yield int(line[1])
+    except BaseException:
+        await stop(child)
+        print((await child.stdout.read()).decode()[-2000:], file=sys.stderr)
+        raise
+    finally:
+        await stop(child)
 
+
+async def h3spec_client(args, authority, other):
+    trailers = 'MUST accept TE with trailers [HTTP/3 4.2]'
+    extension = 'MUST ignore a frame of unknown type, however long [HTTP/3 7.2.8]'
+    roots = args.certs / 'roots.pem'
+    empty = args.certs / 'empty'
+    empty.mkdir(exist_ok=True)
+    env = {'LC_ALL': 'C.UTF-8', 'SYSTEM_CERTIFICATE_PATH': str(roots),
+           'SSL_CERT_FILE': str(roots), 'SSL_CERT_DIR': str(empty)}
+    for case, trusted in ((trailers, other), (trailers, authority), (extension, authority)):
+        roots.write_bytes(trusted.public_bytes(serialization.Encoding.PEM))
+        async with server_port(args.endpoint) as port:
+            peer = await start(args.h3spec, '--debug', '--match', case, '127.0.0.1', port, env=env)
+            try:
+                output, _ = await peer.communicate()
+            finally:
+                await stop(peer)
+        report = output.decode()
+        lines = report.splitlines()
+        require(case in report, report)
+        if trusted is other:
+            require(peer.returncode == 1 and 'TLSUnknownCa' in report and
+                    '1 example, 1 failure' in lines, report)
+            print('ok: h3spec rejected the unrelated authority')
+        else:
+            require(peer.returncode == 0 and 'ALPN: h3' in lines and
+                    '1 example, 0 failures' in lines, report)
+            print(f'ok: h3spec {case}')
+
+
+async def hirsel_server(args, authority, other):
+    async with server_port(args.endpoint) as port:
         def configuration(trusted):
             c = QuicConfiguration(is_client=True, alpn_protocols=['h3'], server_name='localhost')
             c.load_verify_locations(cadata=trusted.public_bytes(serialization.Encoding.PEM))
@@ -280,12 +325,6 @@ async def hirsel_server(args, authority, other):
             for answer in answers:
                 check_message('Hirsel server', answer, [(b':status', b'200')])
             check_dynamic('Hirsel server', peer.http, args.require_dynamic)
-    except BaseException:
-        await stop(child)
-        print((await child.stdout.read()).decode()[-2000:], file=sys.stderr)
-        raise
-    finally:
-        await stop(child)
 
 
 def parse_reports(lines):
@@ -355,7 +394,9 @@ async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--endpoint', type=Path, required=True)
     parser.add_argument('--certs', type=Path, required=True)
-    parser.add_argument('--require-dynamic', action='store_true', help='require bidirectional dynamic QPACK')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--require-dynamic', action='store_true', help='require bidirectional dynamic QPACK')
+    mode.add_argument('--h3spec', type=Path, help='run the h3spec HTTP/3 client cases')
     args = parser.parse_args()
     args.endpoint = args.endpoint.resolve()
     authority, other = issue('interop authority'), issue('another authority')
@@ -364,6 +405,10 @@ async def main():
     (args.certs / 'cert.der').write_bytes(leaf.public_bytes(serialization.Encoding.DER))
     (args.certs / 'key.der').write_bytes(key.private_bytes(
         serialization.Encoding.DER, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    if args.h3spec:
+        args.h3spec = args.h3spec.resolve()
+        await asyncio.wait_for(h3spec_client(args, authority[0], other[0]), DEADLINE)
+        return
     failed = False
     for name, case in (('server', hirsel_server(args, authority[0], other[0])),
                        ('client', hirsel_client(args, leaf, key))):

@@ -83,3 +83,10 @@ Run the package laws with `hirsel test . --all --locked --grant Tasks`. The
 `interop.py` runs a client and a server of this package against two stock aioquic versions.
 The default requirements exercise a peer whose decoder advertises zero capacity.
 Use `requirements-dynamic.txt` and `--require-dynamic` for dynamic QPACK in both directions.
+
+The [interop workflow](.github/workflows/interop.yml) also pins h3spec 0.1.15 on Linux x86-64.
+Pass `--h3spec /path/to/h3spec` to `interop.py` with the same endpoint and certificate directory
+to run both HTTP/3 cases that expect a successful GET response (`TE: trailers` and an unknown
+extension frame). Each case must negotiate `h3` and pass exactly once. An unrelated CA must
+produce `TLSUnknownCa`. This check covers those two requests only and excludes the transport
+and protocol error suites.
