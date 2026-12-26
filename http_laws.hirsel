@@ -1224,6 +1224,50 @@ fn early_answer_keeps_the_response_and_frees_the_stream() -> Result[(), ()] {
     Ok(())
 }
 
+@test
+fn stopping_an_upload_preserves_only_complete_responses() -> Result[(), ()] {
+    for code in [0u64, wire.H3_NO_ERROR, wire.H3_REQUEST_CANCELLED, 0x1234u64] {
+        for reset in [false, true] {
+            let (c0, s0) = peers()
+            let mut client = take c0
+            let mut server = take s0
+            settle(mut client, mut server, 1)
+            connected(mut client, true)
+            connected(mut server, false)
+            let id = client_request(mut client, get(), false)
+            settle(mut client, mut server, 1000000)
+            let handle = option.unwrap(server.handle)
+            result.unwrap(quic.stop(mut server.q, handle, id, code))
+            answer(mut server, id, 200, list.new(), false)
+            release_slot(mut server, id)
+            settle(mut client, mut server, 2000000)
+            let mut stopped = false
+            for ev in client.raw {
+                if let Stopped(s: stream, code: reason, ..) = ev {
+                    if stream == id && reason == code {
+                        stopped = true
+                    }
+                }
+            }
+            assert(stopped && cancelled_with(client, id) == None && !finished(client, id))
+            if reset {
+                result.unwrap(quic.reset(mut server.q, handle, id, wire.H3_REQUEST_CANCELLED, 0))
+                settle(mut client, mut server, 3000000)
+                assert(cancelled_with(client, id) == Some(wire.H3_REQUEST_CANCELLED))
+                assert(!finished(client, id))
+            } else {
+                send_body(mut server, id, quic.payload_whole(shared.new(b"response")), true)
+                settle(mut client, mut server, 3000000)
+                let mut body: Bytes = list.with_capacity(64)
+                assert(read_body(mut client, id, mut body) == 8 && body == b"response")
+                assert(finished(client, id) && cancelled_with(client, id) == None)
+            }
+            assert(drained(client))
+        }
+    }
+    Ok(())
+}
+
 /// Whether QUIC reported room on `id` and then that the peer stopped it.
 fn writable_then_stopped(input: List[quic.Event], id: quic.StreamId) -> bool {
     let mut writable = false

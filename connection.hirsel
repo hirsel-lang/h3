@@ -293,8 +293,7 @@ fn flush_exchange_prefix(mut h: Connection, mut e: quic.Endpoint, k: u64) -> Res
     Ok(done)
 }
 
-/// The peer has stopped this stream and QUIC takes no more bytes for it. The Stopped event that
-/// says so ends the exchange, so what is written before it is dropped.
+/// QUIC has stopped taking bytes on this half of the stream, ahead of the Stopped event.
 fn peer_stopped(h: Connection, e: quic.Endpoint, id: quic.StreamId, error: Error) -> bool noalloc {
     match error {
         Transport(UnknownStream) => true,
@@ -1449,8 +1448,8 @@ fn opened(mut h: Connection, mut e: quic.Endpoint, id: quic.StreamId) -> Result[
     Ok(())
 }
 
-/// RFC 9114 §4.1: a server that answered early asks for no more of the request. QUIC has
-/// reset the sending half; the response keeps coming.
+/// RFC 9114 §4.1 recommends H3_NO_ERROR for stopping an upload. Whatever the code,
+/// only a reset of the response direction makes the response incomplete.
 fn end_upload(mut h: Connection, k: u64) {
     if let Some(p) = replace(mut h.exchanges[k].prefix, None) {
         h.out.queued -= list.len(p.data) - p.at
@@ -1535,7 +1534,7 @@ fn take_event(
         },
         Stopped(c: conn, s: id, code: code, ..) if conn == c => {
             match find(h, id) {
-                Some(k) if h.client && code == wire.H3_NO_ERROR => end_upload(mut h, k),
+                Some(k) if h.client => end_upload(mut h, k),
                 _ => aborted(mut h, mut e, id, code, mut events)?,
             }
         },

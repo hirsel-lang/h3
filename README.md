@@ -79,7 +79,7 @@ encoder honors the peer's SETTINGS and defaults to a 4,096-byte local
 capacity limit and 128 unacknowledged dynamic sections.
 
 Run the package laws with `hirsel test . --all --locked --grant Tasks`. The
-[header-byte benchmark](bench/README.md) runs separately.
+[header-byte benchmark](bench/README.md) and [release loopback suite](bench/loopback/README.md) run separately.
 `interop.py` runs a client and a server of this package against two stock aioquic versions.
 The default requirements exercise a peer whose decoder advertises zero capacity.
 Use `requirements-dynamic.txt` and `--require-dynamic` for dynamic QPACK in both directions.

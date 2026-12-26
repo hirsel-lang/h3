@@ -1,0 +1,36 @@
+pkg_v1.Package(
+    name: "local/h3_loopback",
+    version: "0.0.0",
+    min_hirsel: "0.6.0",
+    charge: ChargeV1,
+    build: Some(Build(root_limit: Some(268435456))),
+    sources: [("main.hirsel", "main"), ("client.hirsel", "main"), ("server.hirsel", "main")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        (
+            "h3",
+            Path(
+                package: "hirsel.ai/h3",
+                major: 6,
+                path: "../..",
+                authority: [Net, Clock, Random, Secret],
+            ),
+        ),
+        (
+            "quic",
+            Published(
+                package: "hirsel.ai/quic",
+                major: 3,
+                root: "sha256:121b758a48015dfa19d3eb8b08a07ab5b5650305a026ad8f40e02ee716b15f98",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/quic",
+                    rev: "1079e242892562dd95a70fc0dacae1229def8595",
+                    reference: None,
+                    dir: None,
+                ),
+                authority: [Net, Clock, Random, Secret],
+            ),
+        ),
+    ],
+    program: Some(Program()),
+)

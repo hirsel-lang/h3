@@ -1,0 +1,141 @@
+fn listener(clock: Clock, r: Random, data: Dir, tickets: bool) -> quic.Endpoint waits {
+    let mut chain: List[Bytes] = list.with_capacity(1)
+    list.push(mut chain, read_file(data, "certs/cert.der"))
+    let key = result.unwrap(secret.seal(read_file(data, "certs/key.der"), "tls_serve"))
+    let id = quic.handshake.Identity(chain: take chain, key: take key, alg: P256)
+    let mut profiles: List[quic.ListenerProfile] = list.new()
+    list.push(mut profiles, quic.ListenerProfile(identity: Some(take id), transport: transport()))
+    let mut e = result.unwrap(quic.endpoint(r, config(r), take profiles))
+    if tickets {
+        result.unwrap(quic.enable_tickets(mut e, clock, quic.handshake.ticket_defaults()))
+        let key = result.unwrap(secret.ticket_key(r))
+        let mut keys: List[quic.handshake.TicketKey] = list.with_capacity(1)
+        list.push(
+            mut keys,
+            quic.handshake.TicketKey(
+                protector: result.unwrap(quic.handshake.ticket_protector(key)),
+                issued_at: host.wall_ms(clock),
+            ),
+        )
+        result.unwrap(quic.set_ticket_keys(mut e, take keys))
+    }
+    take e
+}
+
+fn answer(
+    mut h: h3.Connection,
+    mut e: quic.Endpoint,
+    bodies: List[Shared[Bytes]],
+    event: h3.Event,
+    early: bool,
+) {
+    let Requested(id, req, end) = event else {
+        fail("expected GET")
+    }
+    assert(end && h3.message.method(req) == b"GET")
+    let Some(path) = h3.message.path(req) else {
+        fail("missing path")
+    }
+    for k in 0u64 .. list.len(bodies) {
+        if path == string.as_bytes("/f\(k)") {
+            let mut fields = h3.qpack.empty_fields()
+            h3.qpack.push(
+                mut fields,
+                b"content-length",
+                string.as_bytes("\(list.len(bodies[k]))"),
+                false,
+            )
+            if early {
+                h3.qpack.push(mut fields, b"x-early-stream", b"0", false)
+            }
+            result.unwrap(h3.respond(mut h, mut e, id, 200, fields, false))
+            result
+                .unwrap(h3.send_data(
+                mut h,
+                mut e,
+                id,
+                quic.payload_whole(shared.share(bodies[k])),
+                true,
+            ))
+            result.unwrap(h3.release(mut h, mut e, id))
+            return
+        }
+    }
+    fail("unknown fixture")
+}
+
+fn serve(n: Net, clock: Clock, r: Random, out: Stdout, data: Dir, port: u16, tickets: bool) waits {
+    let mut e = listener(clock, r, data, tickets)
+    let mut bodies: List[Shared[Bytes]] = list.new()
+    for k in 0u64 .. SHORTS + 1 {
+        list.push(mut bodies, shared.new(read_file(data, "www/f\(k)")))
+    }
+    let mut sock = bind(n, port)
+    let mut input: List[quic.Event] = list.new()
+    let mut events: List[h3.Event] = list.new()
+    let mut pending: List[quic.Event] = list.new()
+    let mut live: Option[h3.Connection] = None
+    let mut active: Option[quic.ConnectionHandle] = None
+    let mut early = false
+    result.unwrap(stdout.write(out, "{\"bound\":\(port)}\n"))
+    loop {
+        list.clear(mut input)
+        result.unwrap(quic.drive(mut e, clock, mut sock, mut input, host.mono_ns(clock) + SECOND))
+        for ev in input {
+            match ev {
+                Connected(c: c, alpn: alpn) => {
+                    assert(alpn == "h3")
+                    active = Some(c)
+                    live = Some(result.unwrap(h3.start(mut e, c, false, h3.defaults())))
+                    early = false
+                },
+                Opened(c: c, s: id, early_data: true) if active != Some(c) => {
+                    list.push(mut pending, Opened(c: c, s: id, early_data: true))
+                    continue
+                },
+                Readable(c: c, s: id, early_data: true) if active != Some(c) => {
+                    list.push(mut pending, Readable(c: c, s: id, early_data: true))
+                    continue
+                },
+                Readable(
+                    c: c,
+                    s: id,
+                    early_data: true,
+                ) if active == Some(c) && id == quic.StreamId(0) => {
+                    early = true
+                },
+                Closed(c, _) if active == Some(c) => {
+                    live = None
+                    active = None
+                    continue
+                },
+                _ => (),
+            }
+            if let Some(mut h) = live {
+                if let Connected(..) = ev {
+                    for item in pending {
+                        if let Readable(c: who, s: id, ..) = item {
+                            if active == Some(who) && id == quic.StreamId(0) {
+                                early = true
+                            }
+                        }
+                    }
+                    result.unwrap(h3.receive(mut h, mut e, pending, mut events))
+                    list.clear(mut pending)
+                }
+                result.unwrap(h3.receive_event(mut h, mut e, ev, mut events))
+                if let Some((id, need)) = h3.blocked_stream(h, 0) {
+                    let quic.StreamId(raw) = id
+                    result
+                        .unwrap(stdout.write(
+                        out, "{\"request_blocked\":\(raw),\"required\":\(need)}\n",
+                    ))
+                }
+                for event in events {
+                    answer(mut h, mut e, bodies, event, early)
+                }
+                h3.recycle(mut h, mut events)
+            }
+        }
+    }
+}

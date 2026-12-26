@@ -1,0 +1,379 @@
+type Sample {
+    file: u64,
+    sent: u64,
+    head: bool,
+    received: u64,
+    finished: u64,
+    waiting: u64,
+    blocks: u64,
+    blocked_ns: u64,
+    upload_stop: Option[u64],
+    early_stream: bool
+}
+
+type Trial {
+    start: u64,
+    connected: u64,
+    injected: u64,
+    streams: List[Sample],
+    complete: u64
+}
+
+fn request(
+    mut t: Trial,
+    mut h: h3.Connection,
+    mut e: quic.Endpoint,
+    clock: Clock,
+    k: u64,
+    background: bool,
+) {
+    let mut fields = h3.qpack.empty_fields()
+    h3.qpack.push(mut fields, b":method", b"GET", false)
+    h3.qpack.push(mut fields, b":scheme", b"https", false)
+    h3.qpack.push(mut fields, b":authority", b"localhost", false)
+    h3.qpack.push(mut fields, b":path", string.as_bytes("/f\(k)"), false)
+    if background {
+        h3.qpack.push(mut fields, b"priority", b"u=6, i", false)
+    }
+    let sent = host.mono_ns(clock)
+    let id = result.unwrap(h3.request(mut h, mut e, fields, true))
+    assert(id == quic.StreamId(4 * list.len(t.streams)))
+    list.push(
+        mut t.streams,
+        Sample(
+            file: k,
+            sent,
+            head: false,
+            received: 0,
+            finished: 0,
+            waiting: 0,
+            blocks: 0,
+            blocked_ns: 0,
+            upload_stop: None,
+            early_stream: false,
+        ),
+    )
+}
+
+fn slot(t: Trial, id: quic.StreamId) -> u64 {
+    let quic.StreamId(raw) = id
+    assert(raw % 4 == 0 && raw / 4 < list.len(t.streams))
+    let i = raw / 4
+    assert(t.streams[i].finished == 0)
+    i
+}
+
+fn blocked(mut t: Trial, h: h3.Connection, clock: Clock) {
+    let mut j = 0u64
+    while let Some((id, _)) = h3.blocked_stream(h, j) {
+        let i = slot(t, id)
+        if t.streams[i].waiting == 0 {
+            t.streams[i].waiting = host.mono_ns(clock)
+            t.streams[i].blocks += 1
+        }
+        j += 1
+    }
+}
+
+fn responses(
+    mut t: Trial,
+    mut h: h3.Connection,
+    mut e: quic.Endpoint,
+    mut events: List[h3.Event],
+    mut buf: Bytes,
+    expected: List[Bytes],
+    clock: Clock,
+) {
+    blocked(mut t, h, clock)
+    while list.len(events) != 0 {
+        let event = list.remove(mut events, 0)
+        match event {
+            Responded(id, head) => {
+                let i = slot(t, id)
+                assert(head.status == 200 && !t.streams[i].head)
+                t.streams[i].head = true
+                if t.streams[i].waiting != 0 {
+                    t.streams[i].blocked_ns += host.mono_ns(clock) - t.streams[i].waiting
+                    t.streams[i].waiting = 0
+                }
+                for k in 1u64 .. h3.qpack.count(head.fields) {
+                    if h3.qpack.name(head.fields, k) == b"x-early-stream" {
+                        assert(h3.qpack.value(head.fields, k) == b"0" && i == 0)
+                        t.streams[i].early_stream = true
+                    }
+                }
+            },
+            Body(id, _) => {
+                let i = slot(t, id)
+                assert(t.streams[i].head)
+                list.clear(mut buf)
+                let n = result.unwrap(h3.read_data(mut h, mut e, id, mut buf, mut events))
+                let at = t.streams[i].received
+                let file = t.streams[i].file
+                assert(n == list.len(buf) && at + n <= list.len(expected[file]))
+                assert(buf == list.slice(expected[file], at, at + n))
+                t.streams[i].received += n
+                blocked(mut t, h, clock)
+            },
+            Finished(id) => {
+                let i = slot(t, id)
+                assert(t.streams[i].head && t.streams[i].waiting == 0)
+                assert(t.streams[i].received == list.len(expected[t.streams[i].file]))
+                t.streams[i].finished = host.mono_ns(clock)
+                t.complete += 1
+            },
+            Cancelled(id, code) => {
+                let quic.StreamId(raw) = id
+                fail("cancelled stream \(raw) code \(code)")
+            },
+            Goaway(limit) => fail("GOAWAY cutoff \(limit)"),
+            Trailers(..) => fail("unexpected response trailers"),
+            Informational(..) => fail("unexpected informational response"),
+            Requested(..) => fail("unexpected request"),
+        }
+    }
+}
+
+fn trial(
+    n: Net,
+    clock: Clock,
+    r: Random,
+    port: u16,
+    pin: Inline[u8, 32],
+    mode: String,
+    expected: List[Bytes],
+    take ticket: Option[quic.handshake.ClientSession],
+) -> Result[(Trial, Option[quic.handshake.ClientSession]), String] waits {
+    let mut sock = bind(n, 0)
+    let mut e = result.unwrap(quic.endpoint(r, config(r), list.new()))
+    let mut pins: List[quic.handshake.Pin] = list.with_capacity(1)
+    list.push(mut pins, Cert(pin))
+    let mut live: Option[h3.Connection] = None
+    let mut input: List[quic.Event] = list.new()
+    let mut events: List[h3.Event] = list.new()
+    let mut buf: Bytes = list.with_capacity(131072)
+    let mut t = Trial(
+        start: host.mono_ns(clock),
+        connected: 0,
+        injected: 0,
+        streams: list.new(),
+        complete: 0,
+    )
+    let c = match take ticket {
+        Some(take session) => {
+            let client = quic.connect_resuming(
+                mut e,
+                t.start,
+                std.net.localhost(port),
+                "localhost",
+                take pins,
+                None,
+                transport(),
+                None,
+                take session,
+                true,
+            )
+                ?=> |_| "cannot resume"
+            let mut h = h3.start(mut e, client, true, h3.defaults()) ?=> |_| "no early streams"
+            request(mut t, mut h, mut e, clock, 1, false)
+            live = Some(take h)
+            client
+        },
+        None => result
+            .unwrap(quic.connect(
+            mut e,
+            t.start,
+            std.net.localhost(port),
+            "localhost",
+            take pins,
+            None,
+            transport(),
+        )),
+    }
+    let mixed = mode == "mixed" || mode == "priority"
+    let count = if mixed {
+        SHORTS + 1
+    } else {
+        1u64
+    }
+    let deadline = t.start + 15 * SECOND
+    while t.complete < count || t.connected == 0 {
+        if host.mono_ns(clock) >= deadline {
+            let progress = if list.len(t.streams) == 0 {
+                0u64
+            } else {
+                t.streams[0].received
+            }
+            return Error(
+                "deadline at \(progress) bytes, truncated \(quic.drop_count(e, Truncated)), gaps \(quic.drop_count(e, Gaps)), buffer \(quic.drop_count(e, ReceiveBuffer))",
+            )
+        }
+        list.clear(mut input)
+        result.unwrap(quic.drive(mut e, clock, mut sock, mut input, deadline))
+        for ev in input {
+            match ev {
+                Connected(c: who, alpn: alpn) => {
+                    assert(c == who && alpn == "h3" && t.connected == 0)
+                    t.connected = host.mono_ns(clock)
+                    let evidence = option.unwrap(quic.peer_evidence(e, c))
+                    if mode == "early" {
+                        if !evidence.resumed || !evidence.early_data {
+                            return Error("early data not accepted")
+                        }
+                        assert(t.streams[0].sent <= t.connected)
+                    } else {
+                        assert(!evidence.resumed && !evidence.early_data)
+                        let mut h = result.unwrap(h3.start(mut e, c, true, h3.defaults()))
+                        let k = if mode == "bulk" || mixed {
+                            0u64
+                        } else {
+                            1u64
+                        }
+                        request(mut t, mut h, mut e, clock, k, mode == "priority")
+                        live = Some(take h)
+                    }
+                },
+                Stopped(s: id, code: code, ..) => {
+                    let quic.StreamId(raw) = id
+                    if raw % 4 == 0 && raw / 4 < list.len(t.streams) {
+                        t.streams[raw / 4].upload_stop = Some(code)
+                    }
+                },
+                EarlyDataRejected(_) => return Error("early data rejected"),
+                Closed(..) => return Error("peer closed before completion"),
+                _ => (),
+            }
+            if let Some(mut h) = live {
+                result.unwrap(h3.receive_event(mut h, mut e, ev, mut events))
+                responses(mut t, mut h, mut e, mut events, mut buf, expected, clock)
+                if mixed && t.injected == 0 && t.streams[0].received >= 65536 {
+                    t.injected = t.streams[0].received
+                    assert(t.injected < BULK && t.streams[0].finished == 0)
+                    for k in 1u64 .. SHORTS + 1 {
+                        request(mut t, mut h, mut e, clock, k, false)
+                    }
+                }
+            }
+        }
+    }
+    assert(t.complete == count && list.len(t.streams) == count)
+    let mut saved = quic.take_session_ticket(mut e, c)
+    if mode == "prime" {
+        let until = host.mono_ns(clock) + SECOND / 10
+        while host.mono_ns(clock) < until {
+            if let Some(_) = saved {
+                break
+            }
+            list.clear(mut input)
+            result.unwrap(quic.drive(mut e, clock, mut sock, mut input, until))
+            saved = quic.take_session_ticket(mut e, c)
+        }
+    }
+    quic.close(mut e, c, h3.wire.H3_NO_ERROR, b"")
+    list.clear(mut input)
+    result.unwrap(quic.drive(mut e, clock, mut sock, mut input, host.mono_ns(clock)))
+    Ok((take t, take saved))
+}
+
+fn report(mut line: String, t: Trial) {
+    string.push(
+        mut line, "{\"connect_ns\":\(t.connected - t.start),\"injected_at\":\(t.injected),\"streams\":[",
+    )
+    for i in 0u64 .. list.len(t.streams) {
+        if i > 0 {
+            string.push(mut line, ",")
+        }
+        let x = t.streams[i]
+        if x.file == 0 {
+            let mbps = 8000 * x.received / (x.finished - x.sent)
+            string.push(mut line, "{\"gbps\":\(mbps / 1000).")
+            string.push_uint(mut line, mbps % 1000, 10, 3, '0')
+            string.push(mut line, ",")
+        } else {
+            string.push(mut line, "{")
+        }
+        if let Some(code) = x.upload_stop {
+            string.push(mut line, "\"upload_stop\":\(code),")
+        }
+        string.push(
+            mut line, "\"id\":\(i * 4),\"file\":\(x.file),\"bytes\":\(x.received),\"get_ns\":\(x.finished - x.sent),\"total_ns\":\(x.finished - t.start),\"blocks\":\(x.blocks),\"blocked_ns\":\(x.blocked_ns),\"early_stream_echo\":\(x.early_stream)}",
+        )
+    }
+    string.push(mut line, "]}")
+}
+
+fn client(
+    n: Net,
+    clock: Clock,
+    r: Random,
+    out: Stdout,
+    mode: String,
+    port: u16,
+    pin: Inline[u8, 32],
+    warm: u64,
+    repeats: u64,
+) -> Result[(), Exit] waits {
+    let mut expected: List[Bytes] = list.new()
+    for k in 0u64 .. SHORTS + 1 {
+        if k == 0 && (mode == "fresh" || mode == "early") {
+            list.push(mut expected, b"")
+        } else {
+            list.push(mut expected, fixture(k))
+        }
+    }
+    let mut trials: List[Trial] = list.new()
+    let mut start = 0u64
+    for i in 0u64 .. warm + repeats {
+        let mut ticket: Option[quic.handshake.ClientSession] = None
+        if mode == "early" {
+            let (
+                _,
+                take saved,
+            ) = result.unwrap(trial(n, clock, r, port, pin, "prime", expected, None))
+            let Some(take session) = take saved else {
+                result
+                    .unwrap(stdout.write(
+                    out,
+                    "{\"mode\":\"early\",\"unavailable\":\"no ticket\"}\n",
+                ))
+                return Error(Exit(status: 2))
+            }
+            ticket = Some(take session)
+        }
+        if i == warm {
+            start = host.mono_ns(clock)
+        }
+        match trial(n, clock, r, port, pin, mode, expected, take ticket) {
+            Error(reason) => {
+                result
+                    .unwrap(stdout.write(
+                    out, "{\"mode\":\"\(mode)\",\"unavailable\":\"\(reason)\"}\n",
+                ))
+                return Error(Exit(status: 2))
+            },
+            Ok((take t, _)) => {
+                if i >= warm {
+                    list.push(mut trials, take t)
+                }
+            },
+        }
+    }
+    let elapsed = host.mono_ns(clock) - start
+    let mut line = "{\"mode\":\"\(mode)\",\"warmup\":\(warm),\"count\":\(repeats),\"wall_ns\":\(elapsed)"
+    if mode == "fresh" {
+        string.push(mut line, ",\"fresh_per_second\":\(repeats * SECOND / elapsed)")
+    }
+    if mode == "early" {
+        string.push(mut line, ",\"resumed\":true,\"accepted_early_data\":true")
+    }
+    string.push(mut line, ",\"trials\":[")
+    for i in 0u64 .. repeats {
+        if i > 0 {
+            string.push(mut line, ",")
+        }
+        report(mut line, trials[i])
+    }
+    string.push(mut line, "]}\n")
+    result.unwrap(stdout.write(out, line))
+    Ok(())
+}

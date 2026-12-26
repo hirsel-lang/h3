@@ -1,0 +1,125 @@
+const SECOND: u64 = 1000000000
+
+fn argument(a: Args, i: u64) -> String {
+    let Some(v) = args.get(a, i) else {
+        fail("missing argument")
+    }
+    string.from(v)
+}
+
+fn sealed(r: Random, policy: String) -> Secret[Bytes] {
+    let mut raw: Bytes = list.with_capacity(32)
+    host.random(r, mut raw)
+    result.unwrap(secret.seal(take raw, policy))
+}
+
+fn config(r: Random) -> quic.EndpointConfig {
+    quic.EndpointConfig(
+        member: 0,
+        members: 1,
+        cid: quic.cid_defaults(),
+        max_mtu: 1200,
+        retry: quic.retry_defaults(Never),
+        ack: quic.ack_defaults(),
+        path: quic.path_defaults(),
+        reset_key: sealed(r, "mac"),
+        token_key: sealed(r, "kdf"),
+        limits: quic.EndpointLimits(connections: 64, unvalidated: 16, datagram_bytes: 0),
+    )
+}
+
+fn transport() -> quic.TransportConfig {
+    let mut alpn: List[String] = list.with_capacity(1)
+    list.push(mut alpn, "h3")
+    quic.TransportConfig(
+        max_idle_ms: 20000,
+        initial_max_data: 1048576,
+        initial_max_stream_data: 524288,
+        max_streams_bidi: 8,
+        max_streams_uni: 3,
+        max_datagram_frame: 0,
+        send_bytes: 1048576,
+        flow: quic.flow_defaults(),
+        alpn: take alpn,
+        client_pins: None,
+    )
+}
+
+const BULK: u64 = 4194304
+
+const SHORTS: u64 = 4
+
+fn fixture(k: u64) -> Bytes {
+    let n = if k == 0 {
+        BULK
+    } else {
+        1024u64
+    }
+    let mut b: Bytes = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut b, int.narrow((i * 31 + (i >> 8) * 13 + (i >> 16) + k * 47) & 255))
+    }
+    take b
+}
+
+fn read_file(dir: Dir, path: String) -> Bytes waits {
+    let mut b: Bytes = list.new()
+    result.unwrap(std.file.read(dir, mut b, path))
+    take b
+}
+
+fn bind(n: Net, port: u16) -> UdpSocket waits {
+    let (
+        take sock,
+        _,
+    ) = result
+        .unwrap(host.udp_bind(
+        n,
+        std.net.localhost(port),
+        UdpOptions(
+            slots: 64,
+            slot_bytes: 1536,
+            recv_bytes: 4194304,
+            send_bytes: 4194304,
+            busy_poll_us: 0,
+            stamps: None,
+        ),
+    ))
+    take sock
+}
+
+pub fn main(
+    n: Net,
+    clock: Clock,
+    r: Random,
+    out: Stdout,
+    data: Dir,
+    a: Args,
+) -> Result[(), Exit] waits {
+    let mode = argument(a, 0)
+    if mode == "fixtures" {
+        for k in 0u64 .. SHORTS + 1 {
+            result.unwrap(std.file.write(data, "www/f\(k)", fixture(k)))
+        }
+        return Ok(())
+    }
+    let port: u16 = result.unwrap(int.parse(argument(a, 1)))
+    assert(port != 0)
+    if mode == "serve" || mode == "tickets" {
+        serve(n, clock, r, out, data, port, mode == "tickets")
+    } else {
+        assert(
+            mode == "bulk"
+                || mode == "fresh"
+                || mode == "mixed"
+                || mode == "early"
+                || mode == "priority",
+        )
+        let warm: u64 = result.unwrap(int.parse(argument(a, 2)))
+        let repeats: u64 = result.unwrap(int.parse(argument(a, 3)))
+        assert(repeats > 0)
+        let pin = std.sha256.hash(read_file(data, "certs/cert.der"))
+        return client(n, clock, r, out, mode, port, pin, warm, repeats)
+    }
+    Ok(())
+}
