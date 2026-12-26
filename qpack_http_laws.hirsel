@@ -658,3 +658,40 @@ fn client_shutdown_drains_blocked_responses_and_identifies_unprocessed_requests(
     }
     Ok(())
 }
+
+@test
+fn large_encoder_instructions_grow_only_as_input_arrives() {
+    let mut tuning = transport()
+    tuning.initial_max_stream_data = 131072
+    tuning.initial_max_data = 262144
+    tuning.send_bytes = 131072
+    let (c0, s0) = peers_with_transport(take tuning)
+    let mut client = take c0
+    let mut server = take s0
+    settle(mut client, mut server, 1)
+    let mut limits = h3.defaults()
+    limits.qpack_table_cap = 131072
+    limits.qpack_max_table_capacity = 131072
+    connected_with_limits(mut server, false, limits)
+    let _ = raw_control(mut client)
+    let encoder = open_raw(mut client, false)
+    let mut buf = b"\x02"
+    http_wire.field_coding.write_prefixed(131072, 5, 0x20, mut buf)
+    list.append(mut buf, b"\x41x")
+    http_wire.field_coding.write_prefixed(65537, 7, 0, mut buf)
+    for _ in 0u64 .. 65536 {
+        list.push(mut buf, b'y')
+    }
+    raw_send(mut client, encoder, buf, false)
+    settle(mut client, mut server, 1000000)
+    let Some(conn) = server.h else {
+        fail("missing connection")
+    }
+    assert(h3.decoder_usage(conn) == (0, 0, 0))
+    raw_send(mut client, encoder, b"z", false)
+    settle(mut client, mut server, 2000000)
+    let Some(after) = server.h else {
+        fail("missing connection")
+    }
+    assert(h3.decoder_usage(after) == (65570, 1, 0))
+}

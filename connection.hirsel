@@ -94,6 +94,10 @@ type Outbox {
     queued: u64
 }
 
+fn fits_outbox(out: Outbox, n: u64) -> bool noalloc {
+    out.queued <= out.limit && n <= out.limit - out.queued
+}
+
 type Preface {
     id: quic.StreamId,
     data: Bytes
@@ -155,7 +159,7 @@ fn send_exchange_joined(
     fin: bool,
 ) -> Result[u64, Error] {
     let n = list.len(data)
-    if n > out.limit - out.queued {
+    if !fits_outbox(out, n) {
         return Error(Capacity)
     }
     let ends = fin && list.is_empty(body)
@@ -184,7 +188,7 @@ fn send_critical_prefix(
     data: Bytes,
 ) -> Result[(), Error] {
     let n = list.len(data)
-    if n > out.limit - out.queued {
+    if !fits_outbox(out, n) {
         return Error(Capacity)
     }
     for i in 0u64 .. list.len(out.prefixes) {
@@ -600,8 +604,7 @@ fn send_fields(
     }
     // The peer needs every encoder instruction in order, so there must be room for them before
     // the encoder changes.
-    let free = h.out.limit - h.out.queued
-    if qpack.instruction_bytes(h.encode, size) > free {
+    if !fits_outbox(h.out, qpack.instruction_bytes(h.encode, size)) {
         return Error(Capacity)
     }
     let quic.StreamId(n) = id
@@ -1300,6 +1303,10 @@ pub fn read_data(
     }
 }
 
+fn encoder_buffer(d: qpack.Decoder) -> Bytes {
+    list.with_capacity(order.min(qpack.encoder_buffer_limit(d), 65536u64))
+}
+
 fn qpack_encoder_readable(
     mut h: Connection,
     mut e: quic.Endpoint,
@@ -1308,8 +1315,7 @@ fn qpack_encoder_readable(
 ) -> Result[(), u64] {
     // An idle connection holds no buffer until the peer writes to the QPACK encoder stream.
     if list.capacity(h.encoder_buf) == 0 {
-        let capacity = u32_size(h.limits.qpack_max_table_capacity)
-        h.encoder_buf = list.with_capacity(4 * capacity + 32)
+        h.encoder_buf = encoder_buffer(h.decode)
     }
     loop {
         let (_, before, _) = qpack.decoder_usage(h.decode)
@@ -1319,17 +1325,8 @@ fn qpack_encoder_readable(
             qpack.insert_count_increment(after - before, mut h.feedback)
             owe_feedback(mut h, mut e)?
             if blocked > 0 {
-                let mut j = 0u64
-                while let Some((raw, required)) = qpack.blocked_stream(h.decode, j) {
-                    if required <= after {
-                        let s: quic.StreamId = StreamId(raw)
-                        handle_read(mut h, mut e, s, mut events)?
-                        if qpack.blocked_stream(h.decode, j) == Some((raw, required)) {
-                            j += 1
-                        }
-                    } else {
-                        j += 1
-                    }
+                for raw in qpack.ready_streams(h.decode) {
+                    handle_read(mut h, mut e, StreamId(raw), mut events)?
                 }
             }
         }

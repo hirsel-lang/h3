@@ -1294,3 +1294,77 @@ fn reviewed_qpack() -> Result[(), ()] {
     }
     Ok(())
 }
+
+@test
+fn blocked_bursts_retry_in_arrival_order_after_cancellations() {
+    let mut d = result.unwrap(qpack.decoder(128, 1024))
+    let mut fields = qpack.empty_fields()
+    let mut feedback: Bytes = list.new()
+    let mut expected: Bytes = list.new()
+    for round in 0u64 .. 2 {
+        for i in 0u64 .. 1024 {
+            let id = (i * 773 + round) % 1024 * 4
+            let section = if i % 2 == 0 {
+                b"\x02\x00\x80"
+            } else {
+                b"\x03\x00\x80"
+            }
+            for _ in 0u64 .. 2 {
+                let Ok(
+                    Waiting,
+                ) = qpack.decode(mut d, id, section, 128, mut fields, mut feedback) else {
+                    fail("expected blocked section")
+                }
+            }
+        }
+        assert(qpack.decoder_usage(d) == (0, 0, 1024))
+        if round == 0 {
+            qpack.clear_blocked(mut d)
+        }
+    }
+    for i in 0u64 .. 1024 {
+        if i % 3 == 0 {
+            let id = (i * 773 + 1) % 1024 * 4
+            qpack.cancel(mut d, id, mut feedback)
+            http_wire.field_coding.write_prefixed(id, 6, 0x40, mut expected)
+        }
+    }
+    for phase in 0u64 .. 2 {
+        let insert = if phase == 0 {
+            b"\x3f\x61\x41x\x01a"
+        } else {
+            b"\x41x\x01b"
+        }
+        assert(result.unwrap(qpack.receive_encoder(mut d, insert)) == list.len(insert))
+        let ready = qpack.ready_streams(d)
+        let mut at = 0u64
+        for i in 0u64 .. 1024 {
+            if i % 3 != 0 && i % 2 == phase {
+                let id = (i * 773 + 1) % 1024 * 4
+                assert(ready[at] == id)
+                at += 1
+                let section = if phase == 0 {
+                    b"\x02\x00\x80"
+                } else {
+                    b"\x03\x00\x80"
+                }
+                qpack.clear(mut fields)
+                let Ok(
+                    Decoded,
+                ) = qpack.decode(mut d, id, section, 128, mut fields, mut feedback) else {
+                    fail("retry failed")
+                }
+                assert(qpack.name(fields, 0) == b"x")
+                let value = if phase == 0 {
+                    b"a"
+                } else {
+                    b"b"
+                }
+                assert(qpack.value(fields, 0) == value)
+                http_wire.field_coding.write_prefixed(id, 7, 0x80, mut expected)
+            }
+        }
+        assert(at == list.len(ready) && feedback == expected)
+    }
+    assert(qpack.decoder_usage(d) == (68, 2, 0))
+}

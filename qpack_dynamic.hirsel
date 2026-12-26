@@ -158,7 +158,8 @@ fn field_prefix(
 pub opaque type Decoder {
     table: Table,
     blocked_limit: u64,
-    blocked: List[(u64, u64)]
+    blocked: List[(u64, u64)],
+    blocked_map: Map[u64, u64]
 }
 
 pub type Section = Decoded | Waiting
@@ -169,7 +170,16 @@ pub fn decoder(max_capacity: u64, blocked_limit: u64) -> Result[Decoder, QpackEr
     if max_capacity > wire.MAX_VARINT || blocked_limit > wire.MAX_VARINT {
         return Error(EncoderStream)
     }
-    Ok(Decoder(table: table(max_capacity), blocked_limit: blocked_limit, blocked: list.new()))
+    Ok(Decoder(
+        table: table(max_capacity),
+        blocked_limit: blocked_limit,
+        blocked: list.new(),
+        blocked_map: map.new(),
+    ))
+}
+
+pkg fn encoder_buffer_limit(d: Decoder) -> u64 noalloc {
+    int.saturating_add(int.saturating_mul(4u64, d.table.max_capacity), 32u64)
 }
 
 pub fn decoder_usage(d: Decoder) -> (u64, u64, u64) noalloc {
@@ -183,17 +193,31 @@ pub fn blocked_stream(d: Decoder, index: u64) -> Option[(u64, u64)] noalloc {
     Some(d.blocked[index])
 }
 
+pkg fn ready_streams(d: Decoder) -> List[u64] {
+    let mut ready: List[u64] = list.new()
+    for (stream, index) in d.blocked_map {
+        if d.blocked[index].1 <= d.table.inserts {
+            list.push(mut ready, stream)
+        }
+    }
+    take ready
+}
+
 pub fn clear_blocked(mut d: Decoder) noalloc {
     list.clear(mut d.blocked)
+    d.blocked_map = map.new()
 }
 
 fn blocked_index(d: Decoder, stream: u64) -> Option[u64] noalloc {
-    for i in 0u64 .. list.len(d.blocked) {
-        if d.blocked[i].0 == stream {
-            return Some(i)
-        }
+    option.copied(map.get(d.blocked_map, stream))
+}
+
+fn remove_blocked(mut d: Decoder, index: u64) {
+    let (stream, _) = list.swap_remove(mut d.blocked, index)
+    let _ = map.remove(mut d.blocked_map, stream)
+    if index < list.len(d.blocked) {
+        map.insert(mut d.blocked_map, d.blocked[index].0, index)
     }
-    None
 }
 
 pub fn decode(
@@ -230,12 +254,14 @@ pkg fn decode_marked(
             if list.len(d.blocked) >= d.blocked_limit {
                 return Error(Decompression)
             }
+            list.reserve(mut d.blocked, 1)
+            map.insert(mut d.blocked_map, stream, list.len(d.blocked))
             list.push(mut d.blocked, (stream, required))
         }
         return Ok(Waiting)
     }
     if let Some(k) = pending {
-        let _ = list.remove(mut d.blocked, k)
+        remove_blocked(mut d, k)
     }
     decode_fields(
         d.table,
@@ -257,7 +283,7 @@ pkg fn decode_marked(
 /// A reset abandons any sections, including an unseen field section in flight.
 pub fn cancel(mut d: Decoder, stream: u64, mut feedback: Bytes) {
     if let Some(k) = blocked_index(d, stream) {
-        let _ = list.remove(mut d.blocked, k)
+        remove_blocked(mut d, k)
     }
     if d.table.max_capacity != 0 {
         http_wire.field_coding.write_prefixed(stream, 6, 0x40, mut feedback)
@@ -274,42 +300,37 @@ fn prefixed(
     Ok(v)
 }
 
-fn complete_string(
+fn read_encoder_string(
     input: Bytes,
-    mut i: u64,
-    end: u64,
-    bits: u64,
-    h: u8,
-    max: u64,
-) -> Result[bool, QpackError] noalloc {
-    if i >= end {
-        return Ok(false)
-    }
-    let huffman = input[i] & h != 0
-    let Some(len) = prefixed(input, mut i, end, bits)? else {
-        return Ok(false)
-    }
-    if (!huffman && len > max) || (huffman && len > 0 && (len - 1) / 4 >= max) {
-        return Error(EncoderStream)
-    }
-    if len > end - i {
-        return Ok(false)
-    }
-    i += len
-    Ok(true)
-}
-
-fn insert_string(
-    input: Bytes,
-    mut i: u64,
+    mut at: u64,
     end: u64,
     bits: u64,
     h: u8,
     max: u64,
     mut out: Bytes,
-) -> Result[(), QpackError] {
-    read_string(input, mut i, end, bits, h, max, mut out) ?=> |_| EncoderStream
-    Ok(())
+) -> Result[bool, QpackError] {
+    if at >= end {
+        return Ok(false)
+    }
+    let huffman = input[at] & h != 0
+    let Some(len) = prefixed(input, mut at, end, bits)? else {
+        return Ok(false)
+    }
+    if (!huffman && len > max) || (huffman && len > 0 && (len - 1) / 4 >= max) {
+        return Error(EncoderStream)
+    }
+    if len > end - at {
+        return Ok(false)
+    }
+    if huffman {
+        list.reserve(mut out, order.min(max, int.saturating_mul(2u64, len)))
+        http_wire.field_coding.huffman_decode(input, at, at + len, max, mut out)
+            ?=> |_| EncoderStream
+    } else {
+        list.append(mut out, list.slice(input, at, at + len))
+    }
+    at += len
+    Ok(true)
 }
 
 fn relative(t: Table, index: u64) -> Result[u64, QpackError] noalloc {
@@ -355,7 +376,7 @@ pub fn receive_encoder(mut d: Decoder, input: Bytes) -> Result[u64, QpackError] 
             return Error(EncoderStream)
         }
         let room = d.table.capacity - FIELD_OVERHEAD
-        let mut data: Bytes = list.new()
+        let mut data: Bytes = list.with_capacity(order.min(room, 32u64))
         if b & 0x80 != 0 {
             let Some(index) = prefixed(input, mut i, end, 6)? else {
                 return Ok(at)
@@ -368,21 +389,17 @@ pub fn receive_encoder(mut d: Decoder, input: Bytes) -> Result[u64, QpackError] 
             }
             append_name(d.table, is_static, absolute, mut data) ?=> |_| EncoderStream
         } else {
-            let mut stop = i
-            if !complete_string(input, mut stop, end, 5, 0x20, room)? {
+            if !read_encoder_string(input, mut i, end, 5, 0x20, room, mut data)? {
                 return Ok(at)
             }
-            insert_string(input, mut i, stop, 5, 0x20, room, mut data)?
         }
         let name_end = list.len(data)
         if name_end > room {
             return Error(EncoderStream)
         }
-        let mut stop = i
-        if !complete_string(input, mut stop, end, 7, 0x80, room - name_end)? {
+        if !read_encoder_string(input, mut i, end, 7, 0x80, room - name_end, mut data)? {
             return Ok(at)
         }
-        insert_string(input, mut i, stop, 7, 0x80, room - name_end, mut data)?
         let valid = message.regular(
             list.slice(data, 0, name_end),
             list.slice(data, name_end, list.len(data)),
@@ -697,7 +714,8 @@ fn index_newest(mut e: Encoder, name_hash: u64, field_hash: u64) {
 fn protected_insert(e: Encoder) -> u64 noalloc {
     let mut oldest = e.peer_known
     let mut cur = e.all_head
-    while cur != NO_SLOT {
+    let first = e.table.inserts - e.table.len
+    while cur != NO_SLOT && oldest > first {
         oldest = order.min(oldest, e.nodes[cur].oldest)
         cur = e.nodes[cur].all_next
     }

@@ -22,8 +22,8 @@ type Node: key {
 pub opaque type Scheduler: send {
     buckets: Inline[Bucket, 16],
     smallest_urgency: u8,
-    count: u64,
-    nodes: List[Node]
+    nodes: List[Node],
+    node_map: Map[u64, u64]
 }
 
 fn empty_buckets() -> Inline[Bucket, 16] noalloc {
@@ -43,29 +43,26 @@ fn bucket_index(urgency: u8, incremental: bool) -> u64 noalloc {
 
 /// An empty scheduler (0 heap bytes).
 pub fn scheduler() -> Scheduler noalloc {
-    Scheduler(buckets: empty_buckets(), smallest_urgency: 8, count: 0, nodes: list.new())
+    Scheduler(buckets: empty_buckets(), smallest_urgency: 8, nodes: list.new(), node_map: map.new())
 }
 
 /// The logical heap charge of holding capacity active streams simultaneously.
 pub fn scheduler_charge(capacity: u64) -> u64 noalloc {
-    option.unwrap(charge.seq(bytes[Node], capacity))
+    let nodes = option.unwrap(charge.seq(bytes[Node], capacity))
+    let index = option.unwrap(charge.map(bytes[u64], bytes[u64], capacity))
+    option.unwrap(int.checked_add(nodes, index))
 }
 
 pub fn is_empty(s: Scheduler) -> bool noalloc {
-    s.count == 0
+    list.is_empty(s.nodes)
 }
 
 pub fn len(s: Scheduler) -> u64 noalloc {
-    s.count
+    list.len(s.nodes)
 }
 
 fn find_node(s: Scheduler, id: u64) -> Option[u64] noalloc {
-    for i in 0u64 .. list.len(s.nodes) {
-        if s.nodes[i].id == id {
-            return Some(i)
-        }
-    }
-    None
+    option.copied(map.get(s.node_map, id))
 }
 
 fn link_node(mut s: Scheduler, idx: u64) noalloc {
@@ -163,11 +160,12 @@ pub fn activate(mut s: Scheduler, id: u64, prio: http_wire.priority.Priority) {
         return
     }
     let idx = list.len(s.nodes)
+    list.reserve(mut s.nodes, 1)
+    map.insert(mut s.node_map, id, idx)
     list.push(
         mut s.nodes,
         Node(id, urgency: p.urgency, incremental: p.incremental, prev: NONE, next: NONE),
     )
-    s.count += 1
     link_node(mut s, idx)
 }
 
@@ -187,14 +185,15 @@ pub fn set_priority(mut s: Scheduler, id: u64, prio: http_wire.priority.Priority
 }
 
 /// Removes id from the active set; shrinks storage back to empty when count reaches 0.
-pub fn deactivate(mut s: Scheduler, id: u64) noalloc {
-    let Some(idx) = find_node(s, id) else {
+pub fn deactivate(mut s: Scheduler, id: u64) {
+    let Some(idx) = map.remove(mut s.node_map, id) else {
         return
     }
     unlink_node(mut s, idx)
     let _ = list.swap_remove(mut s.nodes, idx)
     if idx < list.len(s.nodes) {
         let moved = s.nodes[idx]
+        map.insert(mut s.node_map, moved.id, idx)
         let idx32: u32 = int.narrow(idx)
         let bi = bucket_index(moved.urgency, moved.incremental)
         if moved.prev != NONE {
@@ -208,16 +207,14 @@ pub fn deactivate(mut s: Scheduler, id: u64) noalloc {
             s.buckets[bi].tail = idx32
         }
     }
-    s.count -= 1
-    if s.count == 0 {
-        s.nodes = list.new()
-        s.smallest_urgency = 8
+    if list.is_empty(s.nodes) {
+        clear(mut s)
     }
 }
 
 /// Returns the next stream id to schedule without rotating.
 pub fn peek(s: Scheduler) -> Option[u64] noalloc {
-    if s.count == 0 || s.smallest_urgency >= 8 {
+    if list.is_empty(s.nodes) || s.smallest_urgency >= 8 {
         return None
     }
     let u: u64 = int.widen(s.smallest_urgency)
@@ -235,7 +232,7 @@ pub fn peek(s: Scheduler) -> Option[u64] noalloc {
 /// Returns the next stream id to send DATA for. Non-incremental streams stay at the front
 /// of high until deactivated; incremental streams rotate to the back of low for round-robin.
 pub fn next(mut s: Scheduler) -> Option[u64] noalloc {
-    if s.count == 0 || s.smallest_urgency >= 8 {
+    if list.is_empty(s.nodes) || s.smallest_urgency >= 8 {
         return None
     }
     let u: u64 = int.widen(s.smallest_urgency)
@@ -264,10 +261,7 @@ pub fn next(mut s: Scheduler) -> Option[u64] noalloc {
     Some(id)
 }
 
-/// Empties the scheduler and releases its node buffer.
+/// Empties the scheduler and releases its storage.
 pub fn clear(mut s: Scheduler) noalloc {
-    s.buckets = empty_buckets()
-    s.smallest_urgency = 8
-    s.count = 0
-    s.nodes = list.new()
+    s = scheduler()
 }

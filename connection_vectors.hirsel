@@ -2,3 +2,37 @@
 pkg fn decoder_usage(h: Connection) -> (u64, u64, u64) noalloc {
     qpack.decoder_usage(h.decode)
 }
+
+@test
+fn prefix_accounting_and_encoder_reservation_stay_bounded() {
+    for limit in [0u64, 1u64, 65536u64, 0xffffffffu64, int.U64_MAX] {
+        for queued in [0u64, 1u64, 65535u64, limit, int.U64_MAX] {
+            let out = Outbox(limit, queued, prefixes: list.new())
+            for n in [0u64, 1u64, 65536u64, limit, int.U64_MAX] {
+                let expected = match int.checked_add(queued, n) {
+                    Some(total) => total <= limit,
+                    None => false,
+                }
+                assert(fits_outbox(out, n) == expected)
+            }
+        }
+    }
+    for (
+        cap,
+        expected,
+    ) in [
+        (0u64, 32u64),
+        (4096u64, 16416u64),
+        (16376u64, 65536u64),
+        (0xffffffffu64, 65536u64),
+        (wire.MAX_VARINT, 65536u64),
+    ] {
+        let d = result.unwrap(qpack.decoder(cap, 0))
+        let buf = result.unwrap(
+            bound bytes 65536 {
+                encoder_buffer(d)
+            },
+        )
+        assert(list.capacity(buf) == expected)
+    }
+}

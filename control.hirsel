@@ -287,7 +287,10 @@ pub fn read_qpack_encoder(
         return Error(wire.H3_CLOSED_CRITICAL_STREAM)
     }
     if full && used == 0 {
-        return Error(wire.QPACK_ENCODER_STREAM_ERROR)
+        if list.len(buf) >= qpack.encoder_buffer_limit(state) {
+            return Error(wire.QPACK_ENCODER_STREAM_ERROR)
+        }
+        list.try_reserve(mut buf, 1) ?=> |_| wire.H3_EXCESSIVE_LOAD
     }
     Ok(full)
 }

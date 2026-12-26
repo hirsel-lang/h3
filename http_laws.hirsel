@@ -2370,3 +2370,80 @@ fn max_field_section_size_enforced_inbound_and_outbound() -> Result[(), ()] {
     assert(got_client_fit)
     Ok(())
 }
+
+@test
+fn active_priority_changes_preserve_fifo_and_sorted_order_after_removal() {
+    let mut s = absprio.scheduler()
+    let low = http_wire.priority.priority(3, true)
+    let high = http_wire.priority.priority(1, false)
+    for i in 0u64 .. 1024 {
+        absprio.activate(mut s, i * 4, high)
+    }
+    absprio.clear(mut s)
+    assert(absprio.len(s) == 0)
+    for round in 0u64 .. 3 {
+        for i in 0u64 .. 1024 {
+            let id = (i * 773 + round) % 1024 * 4
+            absprio.activate(mut s, id, low)
+        }
+        result.unwrap(
+            bound bytes 0 {
+                for i in 0u64 .. 1024 {
+                    let id = i * 4
+                    if i % 3 == 0 {
+                        absprio.deactivate(mut s, id)
+                        absprio.set_priority(mut s, id, high)
+                    } else if i % 3 == 1 {
+                        absprio.set_priority(mut s, id, high)
+                    } else {
+                        absprio.activate(mut s, id, low)
+                    }
+                }
+                for i in 0u64 .. 1024 {
+                    if i % 3 == 1 {
+                        assert(absprio.next(mut s) == Some(i * 4))
+                        assert(absprio.peek(s) == Some(i * 4))
+                        absprio.deactivate(mut s, i * 4)
+                    }
+                }
+                for pass in 0u64 .. 2 {
+                    for i in 0u64 .. 1024 {
+                        let k = (i * 773 + round) % 1024
+                        if k % 3 == 2 {
+                            assert(absprio.next(mut s) == Some(k * 4))
+                            if pass == 1 {
+                                absprio.deactivate(mut s, k * 4)
+                            }
+                        }
+                    }
+                }
+                assert(absprio.is_empty(s) && absprio.peek(s) == None)
+            },
+        )
+    }
+}
+
+@test
+fn settings_duplicates_use_the_whole_identifier_and_require_a_value() {
+    let mut input = b"\xff"
+    for id in [1u64, 63u64, 64u64, 127u64, 16384u64, wire.MAX_VARINT] {
+        wire.write_varint(id, mut input)
+        wire.write_varint(id, mut input)
+    }
+    let end = list.len(input)
+    let parsed = result.unwrap(wire.read_settings(input, 1, end))
+    for id in [1u64, 63u64, 64u64, 127u64, 16384u64, wire.MAX_VARINT] {
+        assert(wire.setting(parsed, id) == Some(id))
+        list.truncate(mut input, end)
+        wire.write_varint(id, mut input)
+        let Error(truncated) = wire.read_settings(input, 1, list.len(input)) else {
+            fail("missing value")
+        }
+        assert(truncated == wire.H3_FRAME_ERROR)
+        wire.write_varint(0, mut input)
+        let Error(duplicate) = wire.read_settings(input, 1, list.len(input)) else {
+            fail("duplicate")
+        }
+        assert(duplicate == wire.H3_SETTINGS_ERROR)
+    }
+}
