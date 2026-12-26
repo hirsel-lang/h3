@@ -773,13 +773,15 @@ pub fn encode(
     mut instructions: Bytes,
     mut out: Bytes,
 ) -> Result[bool, QpackError] {
+    if count(fields) == 0 {
+        list.put_word_le(mut out, 0u16)
+        return Ok(false)
+    }
     if e.capacity < FIELD_OVERHEAD {
         encode_section(fields, mut out)
         return Ok(false)
     }
-    let mut section: Bytes = list.new()
-    let (at, dynamic) = encode_headed(mut e, stream, None, fields, mut instructions, mut section)?
-    list.append(mut out, list.slice(section, at, list.len(section)))
+    let (_, dynamic) = encode_into(mut e, stream, None, fields, 2, mut instructions, mut out)?
     Ok(dynamic)
 }
 
@@ -811,6 +813,92 @@ pkg fn put_before(mut out: Bytes, at: u64, end: u64) -> u64 noalloc {
     at - n
 }
 
+fn prefixed_len(v: u64, bits: u64) -> u64 noalloc {
+    let max = (1u64 << bits) - 1
+    if v < max {
+        return 1
+    }
+    let mut rem = v - max
+    let mut n = 2u64
+    while rem >= 128 {
+        rem = rem >> 7
+        n += 1
+    }
+    n
+}
+
+fn write_prefixed_at(v: u64, bits: u64, flags: u8, mut out: Bytes, at: u64) -> u64 noalloc {
+    let max = (1u64 << bits) - 1
+    if v < max {
+        out[at] = flags | int.narrow(v)
+        return at + 1
+    }
+    out[at] = flags | int.narrow(max)
+    let mut rem = v - max
+    let mut pos = at + 1
+    while rem >= 128 {
+        out[pos] = int.narrow((rem & 0x7f) | 0x80)
+        rem = rem >> 7
+        pos += 1
+    }
+    out[pos] = int.narrow(rem)
+    pos + 1
+}
+
+fn write_long_prefix(
+    encoded: u64,
+    delta: u64,
+    sign: u8,
+    lines_start: u64,
+    head_room: u64,
+    mut out: Bytes,
+) -> u64 {
+    let plen = prefixed_len(encoded, 8) + prefixed_len(delta, 7)
+    let start = if plen <= head_room {
+        lines_start - plen
+    } else {
+        let orig = lines_start - head_room
+        let end = list.len(out)
+        let extra = plen - head_room
+        list.fill(mut out, extra, 0)
+        list.copy_within(mut out, lines_start, orig + plen, end - lines_start)
+        orig
+    }
+    let next = write_prefixed_at(encoded, 8, 0, mut out, start)
+    let _ = write_prefixed_at(delta, 7, sign, mut out, next)
+    start
+}
+
+fn finish_prefix(
+    mut e: Encoder,
+    stream: u64,
+    base: u64,
+    lines: Lines,
+    lines_start: u64,
+    head_room: u64,
+    mut out: Bytes,
+) -> (u64, bool) {
+    if lines.required == 0 {
+        return (lines_start - 2, false)
+    }
+    let encoded = encoded_count(lines.required, e.table.max_capacity)
+    let (delta, sign) = if base < lines.required {
+        (lines.required - base - 1, 0x80u8)
+    } else {
+        (base - lines.required, 0u8)
+    }
+    let at = if encoded < 255 && delta < 127 {
+        let start = lines_start - 2
+        out[start] = int.narrow(encoded)
+        out[start + 1] = sign | int.narrow(delta)
+        start
+    } else {
+        write_long_prefix(encoded, delta, sign, lines_start, head_room, mut out)
+    }
+    push_pending(mut e, stream, lines.oldest, lines.required)
+    (at, true)
+}
+
 /// Encode one section into an empty `out`: a `:status` if given, then fields.
 /// Returns where the section starts, after room for a frame head, and what encode returns.
 pkg fn encode_headed(
@@ -821,8 +909,27 @@ pkg fn encode_headed(
     mut instructions: Bytes,
     mut out: Bytes,
 ) -> Result[(u64, bool), QpackError] {
-    list.reserve(mut out, BEFORE_LINES)
-    list.fill(mut out, BEFORE_LINES, 0)
+    encode_into(mut e, stream, status, fields, BEFORE_LINES, mut instructions, mut out)
+}
+
+fn encode_into(
+    mut e: Encoder,
+    stream: u64,
+    status: Option[u16],
+    fields: Fields,
+    head_room: u64,
+    mut instructions: Bytes,
+    mut out: Bytes,
+) -> Result[(u64, bool), QpackError] {
+    let lines_start = list.len(out) + head_room
+    if head_room == 2 {
+        let n = count(fields)
+        list.reserve(mut out, 2 + n + (n >> 2))
+        list.put_word_le(mut out, 0u16)
+    } else {
+        list.reserve(mut out, head_room)
+        list.fill(mut out, head_room, 0)
+    }
     let mut lines = Lines(oldest: wire.MAX_VARINT, required: 0)
     let base = e.table.inserts
     let dynamic = e.capacity >= FIELD_OVERHEAD
@@ -868,18 +975,7 @@ pkg fn encode_headed(
             mut out,
         )?
     }
-    let prefix_base = if lines.required == 0 {
-        0u64
-    } else {
-        base
-    }
-    let end = list.len(out)
-    write_field_prefix(lines.required, prefix_base, e.table.max_capacity, mut out)
-    let at = put_before(mut out, BEFORE_LINES, end)
-    if lines.required != 0 {
-        push_pending(mut e, stream, lines.oldest, lines.required)
-    }
-    Ok((at, lines.required != 0))
+    Ok(finish_prefix(mut e, stream, base, lines, lines_start, head_room, mut out))
 }
 
 /// The oldest entry a new section must keep, or None when it can make no references.

@@ -38,3 +38,135 @@ fn huffman_lengths_match_field_coding() {
         }
     }
 }
+
+fn check_prefixed_parity(v: u64, bits: u64, flags: u8) {
+    let mut expected: Bytes = list.new()
+    http_wire.field_coding.write_prefixed(v, bits, flags, mut expected)
+    let len = prefixed_len(v, bits)
+    assert(len == list.len(expected))
+    let mut actual: Bytes = list.new()
+    list.fill(mut actual, len + 4, 0xaa)
+    let next = write_prefixed_at(v, bits, flags, mut actual, 2)
+    assert(next == 2 + len)
+    assert(actual[0] == 0xaa && actual[1] == 0xaa)
+    assert(actual[2 + len] == 0xaa && actual[3 + len] == 0xaa)
+    assert(list.slice(actual, 2, 2 + len) == expected)
+}
+
+@test
+fn inline_prefix_matches_field_coding() {
+    let vals: List[
+        u64,
+    ] = [
+        0,
+        1,
+        125,
+        126,
+        127,
+        128,
+        253,
+        254,
+        255,
+        256,
+        382,
+        383,
+        16510,
+        16511,
+        16638,
+        16639,
+        2097406,
+        2097407,
+        wire.MAX_VARINT,
+    ]
+    for v in vals {
+        check_prefixed_parity(v, 8, 0)
+        check_prefixed_parity(v, 7, 0)
+        check_prefixed_parity(v, 7, 0x80)
+    }
+}
+
+fn check_encode_and_headed_parity(
+    mut enc: Encoder,
+    mut dec: Decoder,
+    stream: u64,
+    fields: Fields,
+    pre_len: u64,
+) {
+    let mut enc_copy = clone(enc)
+    let mut inst_a: Bytes = list.new()
+    let mut out_a: Bytes = list.new()
+    list.fill(mut out_a, pre_len, 0x5a)
+    let dyn_a = result.unwrap(encode(mut enc, stream, fields, mut inst_a, mut out_a))
+    for i in 0u64 .. pre_len {
+        assert(out_a[i] == 0x5a)
+    }
+    let sec_a = list.slice(out_a, pre_len, list.len(out_a))
+    let mut inst_b: Bytes = list.new()
+    let mut out_b: Bytes = list.new()
+    let (
+        at_b,
+        dyn_b,
+    ) = result.unwrap(encode_headed(mut enc_copy, stream, None, fields, mut inst_b, mut out_b))
+    let sec_b = list.slice(out_b, at_b, list.len(out_b))
+    assert(dyn_a == dyn_b)
+    assert(inst_a == inst_b)
+    assert(sec_a == sec_b)
+    assert(result.unwrap(receive_encoder(mut dec, inst_a)) == list.len(inst_a))
+    let mut decoded = empty_fields()
+    let mut feedback: Bytes = list.new()
+    if let Ok(Decoded) = decode(mut dec, stream, sec_a, 65536, mut decoded, mut feedback) {} else {
+        fail("expected decoded section")
+    }
+    assert(decoded == fields)
+    assert(result.unwrap(receive_decoder(mut enc, feedback)) == list.len(feedback))
+}
+
+@test
+fn direct_encode_matches_headed_across_prefix_boundaries() {
+    let cap = 32768u64
+    let mut enc = result.unwrap(encoder(cap, cap, 16, 64))
+    let mut dec = result.unwrap(decoder(cap, 16))
+    check_encode_and_headed_parity(mut enc, mut dec, 0, empty_fields(), 0)
+    check_encode_and_headed_parity(mut enc, mut dec, 0, empty_fields(), 11)
+    let mut inst: Bytes = list.new()
+    let mut sec: Bytes = list.new()
+    for i in 0u64 .. 400 {
+        let mut f = empty_fields()
+        let nm = "x-k\(i)"
+        let val = "v\(i)"
+        push(mut f, string.as_bytes(nm), string.as_bytes(val), false)
+        if i == 0 || i == 253 || i == 254 || i == 255 || i == 381 || i == 382 || i == 383 {
+            check_encode_and_headed_parity(mut enc, mut dec, 0, f, 7)
+        } else {
+            list.clear(mut inst)
+            list.clear(mut sec)
+            let _ = result.unwrap(encode(mut enc, 0, f, mut inst, mut sec))
+            assert(result.unwrap(receive_encoder(mut dec, inst)) == list.len(inst))
+            let mut decoded = empty_fields()
+            let mut feedback: Bytes = list.new()
+            if let Ok(Decoded) = decode(mut dec, 0, sec, 65536, mut decoded, mut feedback) {} else {
+                fail("expected decoded priming section")
+            }
+            assert(result.unwrap(receive_decoder(mut enc, feedback)) == list.len(feedback))
+        }
+    }
+    let probe_indices: List[u64] = [0, 144, 145, 253, 254, 255, 272, 273, 381, 382, 383, 399]
+    for idx in probe_indices {
+        let mut f = empty_fields()
+        let nm = "x-k\(idx)"
+        let val = "v\(idx)"
+        push(mut f, string.as_bytes(nm), string.as_bytes(val), false)
+        push(mut f, b":path", b"/boundary/check", false)
+        check_encode_and_headed_parity(mut enc, mut dec, 4, f, 0)
+        check_encode_and_headed_parity(mut enc, mut dec, 4, f, 19)
+    }
+    let mut enc_neg = result.unwrap(encoder(cap, cap, 16, 64))
+    let mut dec_neg = result.unwrap(decoder(cap, 16))
+    let mut many = empty_fields()
+    for i in 0u64 .. 135 {
+        let nm = "x-neg-\(i)"
+        let val = "val-\(i)"
+        push(mut many, string.as_bytes(nm), string.as_bytes(val), false)
+    }
+    check_encode_and_headed_parity(mut enc_neg, mut dec_neg, 8, many, 5)
+}
