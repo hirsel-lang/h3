@@ -25,3 +25,16 @@ pkg fn example_duplicate(rel: u64) -> Bytes {
 pkg fn static_lookup(name: Bytes, value: Bytes) -> (Option[u64], Option[u64]) noalloc {
     find_static(name, value)
 }
+
+@test
+fn huffman_lengths_match_field_coding() {
+    for i in 0u64 .. 256 {
+        let mut input: Bytes = [int.narrow(i)]
+        for _ in 0u64 .. 8 {
+            let mut coded: Bytes = list.new()
+            http_wire.field_coding.huffman_encode(input, mut coded)
+            assert(coded_len(input) == list.len(coded))
+            list.push(mut input, b'0')
+        }
+    }
+}

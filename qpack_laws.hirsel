@@ -949,6 +949,53 @@ fn static_encodes(fields: qpack.Fields, wire: Bytes) {
     static_decodes(wire, 65536, fields)
 }
 
+@test
+fn static_section_string_choices() {
+    let mut fields = qpack.empty_fields()
+    static_encodes(fields, b"\x00\x00")
+    qpack.push(mut fields, b":method", b"GET", false)
+    qpack.push(mut fields, b"x", b"00", false)
+    qpack.push(mut fields, b"y", b"000", true)
+    qpack.push(mut fields, b"z", b"\xff\x00\xff", false)
+    qpack.push(mut fields, b"custom-key", b"custom-value", false)
+    let expected = hex(
+        b"0000d121780230303179820001217a03ff00ff2f0125a849e95ba97d7f8925a849e95bb8e8b4bf",
+    )
+    static_encodes(fields, expected)
+    let mut out: Bytes = list.with_capacity(1 + list.len(expected))
+    list.push(mut out, 42)
+    result.unwrap(
+        bound bytes 0 {
+            qpack.encode_section(fields, mut out)
+        },
+    )
+    assert(out[0] == 42 && list.slice(out, 1, list.len(out)) == expected)
+}
+
+@test
+fn static_section_string_prefix_boundaries() {
+    static_refused(hex(b"0000517fffffffffffffffff40"), int.U64_MAX, Decompression)
+    static_refused(hex(b"000051ffffffffffffffffff40"), int.U64_MAX, Decompression)
+    for n in [126u64, 127u64, 128u64, 254u64, 255u64, 256u64] {
+        let mut raw: Bytes = list.new()
+        list.fill(mut raw, n, 0xff)
+        let mut digits: Bytes = list.new()
+        list.fill(mut digits, n * 8 / 5, b'0')
+        let mut fields = qpack.empty_fields()
+        qpack.push(mut fields, b":path", raw, false)
+        qpack.push(mut fields, b":path", digits, false)
+        let mut wire = b"\x00\x00\x51"
+        http_wire.field_coding.write_prefixed(n, 7, 0, mut wire)
+        list.append(mut wire, raw)
+        list.push(mut wire, 0x51)
+        http_wire.field_coding.write_prefixed(n, 7, 0x80, mut wire)
+        list.fill(mut wire, n - 1, 0)
+        let padding = (8 * n) % 5
+        list.push(mut wire, int.narrow((1u64 << padding) - 1))
+        static_encodes(fields, wire)
+    }
+}
+
 fn static_refused(wire: Bytes, max: u64, expected: qpack.QpackError) {
     let mut fields = qpack.empty_fields()
     match qpack.decode_section(wire, 0, list.len(wire), max, mut fields) {

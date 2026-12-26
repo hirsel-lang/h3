@@ -166,8 +166,29 @@ fn read_string(
     Ok(())
 }
 
+const HUFFMAN_WIDTHS: FrozenBytes = huffman_widths()
+
+/// Eight copies of a symbol occupy exactly its bit width in bytes, without padding.
+fn huffman_widths() -> FrozenBytes {
+    let mut widths: Bytes = list.with_capacity(256)
+    for i in 0u64 .. 256 {
+        let repeated: Bytes = [int.narrow(i); 8]
+        list.push(mut widths, int.narrow(http_wire.field_coding.huffman_len(repeated)))
+    }
+    bytebuf.freeze(take widths)
+}
+
+fn coded_len(s: Bytes) -> u64 noalloc {
+    let widths = bytebuf.as_bytes(HUFFMAN_WIDTHS)
+    let mut bits = 0u64
+    for b in s {
+        bits += int.widen(widths[int.widen(b)])
+    }
+    int.div_ceil(bits, 8)
+}
+
 fn write_string(s: Bytes, bits: u64, flags: u8, h_bit: u8, mut out: Bytes) {
-    let h = http_wire.field_coding.huffman_len(s)
+    let h = coded_len(s)
     if h < list.len(s) {
         http_wire.field_coding.write_prefixed(h, bits, flags | h_bit, mut out)
         http_wire.field_coding.huffman_encode(s, mut out)
@@ -178,11 +199,20 @@ fn write_string(s: Bytes, bits: u64, flags: u8, h_bit: u8, mut out: Bytes) {
 }
 
 fn find_static(name: Bytes, value: Bytes) -> (Option[u64], Option[u64]) noalloc {
+    lookup_static(name, value, STATIC_INDEX, STATIC_ENTRIES)
+}
+
+fn lookup_static(
+    name: Bytes,
+    value: Bytes,
+    index: StaticIndex,
+    entries: Inline[(u16, u8, u16, u8), 99],
+) -> (Option[u64], Option[u64]) noalloc {
     let nlen = list.len(name)
     if nlen > STATIC_MAX_NAME_LEN {
         return (None, None)
     }
-    let (start_u8, count_u8) = STATIC_INDEX.by_len[nlen]
+    let (start_u8, count_u8) = index.by_len[nlen]
     if count_u8 == 0 {
         return (None, None)
     }
@@ -190,17 +220,17 @@ fn find_static(name: Bytes, value: Bytes) -> (Option[u64], Option[u64]) noalloc 
     let start: u64 = int.widen(start_u8)
     let end = start + int.widen(count_u8)
     for ni in start .. end {
-        let (first_u8, vstart_u8, vcount_u8) = STATIC_INDEX.names[ni]
+        let (first_u8, vstart_u8, vcount_u8) = index.names[ni]
         let first: u64 = int.widen(first_u8)
-        let (na, _, _, _) = STATIC_ENTRIES[first]
+        let (na, _, _, _) = entries[first]
         let a: u64 = int.widen(na)
         if list.slice(text, a, a + nlen) == name {
             let vlen = list.len(value)
             let vstart: u64 = int.widen(vstart_u8)
             let vend = vstart + int.widen(vcount_u8)
             for vi in vstart .. vend {
-                let idx: u64 = int.widen(STATIC_INDEX.vals[vi])
-                let (_, _, va, vl) = STATIC_ENTRIES[idx]
+                let idx: u64 = int.widen(index.vals[vi])
+                let (_, _, va, vl) = entries[idx]
                 let vl_u64: u64 = int.widen(vl)
                 if vl_u64 == vlen {
                     let c: u64 = int.widen(va)
@@ -229,8 +259,16 @@ fn status_digits(status: u16) -> Inline[u8, 3] noalloc {
 pub fn encode_section(f: Fields, mut out: Bytes) {
     list.push(mut out, 0)
     list.push(mut out, 0)
+    if count(f) == 0 {
+        return
+    }
+    let index = STATIC_INDEX
+    let entries = STATIC_ENTRIES
     for i in 0u64 .. count(f) {
-        write_static_field(name(f, i), value(f, i), sensitive(f, i), mut out)
+        let nm = name(f, i)
+        let val = value(f, i)
+        let found = lookup_static(nm, val, index, entries)
+        write_matched_field(nm, val, found, sensitive(f, i) || secret_name(nm), mut out)
     }
 }
 
