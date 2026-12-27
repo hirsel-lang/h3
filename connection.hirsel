@@ -303,7 +303,29 @@ fn peer_stopped(h: Connection, e: quic.Endpoint, id: quic.StreamId, error: Error
     match error {
         Transport(UnknownStream) => true,
         Transport(StreamState) => quic.reset_final_size(e, h.handle, id) != None,
-        _ => false,
+        Configuration
+            | State
+            | Message
+            | Capacity
+            | Transport(
+                quic.Config
+                    | quic.RetrySetting(..)
+                    | quic.AckSetting(..)
+                    | quic.PathSetting(..)
+                    | quic.Capacity(..)
+                    | quic.CidSetting(..)
+                    | quic.CidExhausted
+                    | quic.ReceiveWindow
+                    | quic.Limit
+                    | quic.Handshake(..)
+                    | quic.UnknownConnection
+                    | quic.UnknownStream
+                    | quic.StreamState
+                    | StreamReset(..)
+                    | quic.TooLarge(..)
+                    | quic.Unsupported
+                    | quic.Path(..),
+            ) => false,
     }
 }
 
@@ -943,7 +965,7 @@ pub fn recycle(mut h: Connection, mut events: List[Event]) noalloc {
                 keep_fields(mut h, take fields)
             },
             Trailers(_, take fields) => keep_fields(mut h, take fields),
-            _ => (),
+            Body(..) | Finished(..) | Cancelled(..) | Goaway(..) => (),
         }
     }
 }
@@ -977,7 +999,9 @@ fn consume_headers(
             return Ok(false)
         },
         Error(TooLarge) => return Error(StreamFault(wire.H3_MESSAGE_ERROR)),
-        Error(_) => return Error(ConnectionFault(wire.QPACK_DECOMPRESSION_FAILED)),
+        Error(
+            qpack.Decompression | qpack.EncoderStream | qpack.DecoderStream,
+        ) => return Error(ConnectionFault(wire.QPACK_DECOMPRESSION_FAILED)),
         Ok(Decoded) => (),
     }
     owe_feedback(mut h, mut e) ?=> |code| ConnectionFault(code)
@@ -1043,7 +1067,7 @@ fn consume_headers(
             h.exchanges[k].phase = Tail
             list.push(mut events, Trailers(id, take fields))
         },
-        _ => return Error(ConnectionFault(wire.H3_FRAME_UNEXPECTED)),
+        Tail | End => return Error(ConnectionFault(wire.H3_FRAME_UNEXPECTED)),
     }
     Ok(true)
 }
@@ -1632,7 +1656,7 @@ fn take_event(
         Stopped(c: conn, s: id, code: code, ..) if conn == c => {
             match find(h, id) {
                 Some(k) if h.client => end_upload(mut h, k),
-                _ => aborted(mut h, mut e, id, code, mut events)?,
+                None | Some(..) => aborted(mut h, mut e, id, code, mut events)?,
             }
         },
         Closed(conn, _) if conn == c => {
@@ -1653,7 +1677,17 @@ fn take_event(
             }
             h.out.queued = 0
         },
-        _ => (),
+        quic.Connected(..)
+            | quic.Opened(..)
+            | quic.Readable(..)
+            | quic.EarlyDataRejected(..)
+            | quic.Writable(..)
+            | quic.Acked(..)
+            | quic.Reset(..)
+            | quic.Stopped(..)
+            | quic.Datagram(..)
+            | quic.DatagramRoomChanged(..)
+            | quic.Closed(..) => (),
     }
     Ok(())
 }

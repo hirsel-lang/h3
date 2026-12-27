@@ -623,7 +623,10 @@ fn early_hints_shared_body_and_goaway() -> Result[(), ()] {
                 false,
             ) {
                 Error(Message) => (),
-                _ => fail("a field no response may carry must not be sent"),
+                Ok(..)
+                    | Error(
+                        h3.Configuration | h3.State | h3.Message | h3.Capacity | h3.Transport(..),
+                    ) => fail("a field no response may carry must not be sent"),
             }
         }
     }
@@ -991,7 +994,12 @@ fn said(side: Side) -> List[String] {
                 Requested(..) => "requested",
                 Finished(_) => "finished",
                 Cancelled(_, 0x10e) => "malformed",
-                _ => "other",
+                h3.Informational(..)
+                    | h3.Responded(..)
+                    | h3.Body(..)
+                    | h3.Trailers(..)
+                    | h3.Cancelled(..)
+                    | h3.Goaway(..) => "other",
             },
         )
     }
@@ -1060,7 +1068,12 @@ fn read_reported(mut side: Side, id: quic.StreamId, room: u64, mut body: Bytes) 
             Finished(_) => {
                 finished = true
             },
-            _ => fail("the upload did not stay a body"),
+            h3.Requested(..)
+                | h3.Informational(..)
+                | h3.Responded(..)
+                | h3.Trailers(..)
+                | h3.Cancelled(..)
+                | h3.Goaway(..) => fail("the upload did not stay a body"),
         }
         at += 1
     }
@@ -1170,7 +1183,12 @@ fn an_upload_reset_between_frames_never_finishes() -> Result[(), ()] {
             Cancelled(at, _) => {
                 cancelled = at == id
             },
-            _ => (),
+            h3.Requested(..)
+                | h3.Informational(..)
+                | h3.Responded(..)
+                | h3.Body(..)
+                | h3.Trailers(..)
+                | h3.Goaway(..) => (),
         }
     }
     assert(cancelled)
@@ -1277,7 +1295,16 @@ fn writable_then_stopped(input: List[quic.Event], id: quic.StreamId) -> bool {
                 writable = writable || s == id
             },
             Stopped(s: s, ..) if s == id => return writable,
-            _ => (),
+            quic.Connected(..)
+                | quic.Opened(..)
+                | quic.Readable(..)
+                | quic.EarlyDataRejected(..)
+                | quic.Acked(..)
+                | quic.Reset(..)
+                | quic.Stopped(..)
+                | quic.Datagram(..)
+                | quic.DatagramRoomChanged(..)
+                | quic.Closed(..) => (),
         }
     }
     false
@@ -1894,7 +1921,12 @@ fn run_simultaneous_uploads(uploads: u64, size: u64, chunk_size: u64, gets: u64,
                         }
                     }
                 },
-                _ => (),
+                h3.Requested(..)
+                    | h3.Informational(..)
+                    | h3.Responded(..)
+                    | h3.Body(..)
+                    | h3.Trailers(..)
+                    | h3.Goaway(..) => (),
             }
         }
         // Drain upload bodies in reverse order so later streams are never starved.
@@ -1939,7 +1971,11 @@ fn run_simultaneous_uploads(uploads: u64, size: u64, chunk_size: u64, gets: u64,
                         }
                     }
                 },
-                _ => (),
+                h3.Requested(..)
+                    | h3.Informational(..)
+                    | h3.Responded(..)
+                    | h3.Trailers(..)
+                    | h3.Goaway(..) => (),
             }
         }
         if gets > 0 && done_gets == gets && done_uploads == 0 {
@@ -2026,7 +2062,11 @@ fn a_whole_reply_arrives_wherever_the_window_ends() -> Result[(), ()] {
                             ends += 1
                         },
                         Cancelled(..) => fail("a reply was cut short"),
-                        _ => (),
+                        h3.Requested(..)
+                            | h3.Informational(..)
+                            | h3.Body(..)
+                            | h3.Trailers(..)
+                            | h3.Goaway(..) => (),
                     }
                 }
             }

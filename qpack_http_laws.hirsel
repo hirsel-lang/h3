@@ -576,7 +576,10 @@ fn client_shutdown_drains_blocked_responses_and_identifies_unprocessed_requests(
             assert(h3.active_exchanges(conn) == 4)
             match h3.request(mut conn, mut client.q, flat(get()), true) {
                 Error(State) => (),
-                _ => fail("opened a new request after GOAWAY"),
+                Ok(..)
+                    | Error(
+                        h3.Configuration | h3.State | h3.Message | h3.Capacity | h3.Transport(..),
+                    ) => fail("opened a new request after GOAWAY"),
             }
         }
         assert(pump(mut client, mut server, CLIENT, 4000000) > 0)

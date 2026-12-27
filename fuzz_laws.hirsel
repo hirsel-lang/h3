@@ -39,14 +39,20 @@ fn check_resp_valid(fields: List[Field], expected_status: u16) {
 fn check_resp_malformed(fields: List[Field], label: String) {
     match message.response(flat(fields)) {
         Error(Malformed) => (),
-        _ => fail("invalid response accepted: \(label)"),
+        Ok(..)
+            | Error(
+                message.Malformed | message.UnsupportedConnect,
+            ) => fail("invalid response accepted: \(label)"),
     }
 }
 
 fn check_trailers_malformed(fields: List[Field], label: String) {
     match message.trailers(flat(fields)) {
         Error(Malformed) => (),
-        _ => fail("invalid trailers accepted: \(label)"),
+        Ok(..)
+            | Error(
+                message.Malformed | message.UnsupportedConnect,
+            ) => fail("invalid trailers accepted: \(label)"),
     }
 }
 
@@ -111,7 +117,14 @@ fn send_raw_request_and_check(
                     }
                     got_cancel = true
                 },
-                _ => (),
+                h3.Requested(..)
+                    | h3.Informational(..)
+                    | h3.Responded(..)
+                    | h3.Body(..)
+                    | h3.Trailers(..)
+                    | h3.Finished(..)
+                    | h3.Cancelled(..)
+                    | h3.Goaway(..) => (),
             }
         }
         if !got_cancel {
@@ -1288,7 +1301,16 @@ fn rfc_9114_wire_varint_control_and_stream_fuzz_oracle() -> Result[(), ()] {
                     Finished(id) if id == sid => {
                         got_fin = true
                     },
-                    _ => fail("unexpected event on complex GREASE + non-minimal request"),
+                    h3.Requested(..)
+                        | h3.Informational(..)
+                        | h3.Responded(..)
+                        | h3.Body(..)
+                        | h3.Trailers(..)
+                        | h3.Finished(..)
+                        | h3.Cancelled(..)
+                        | h3.Goaway(
+                            ..,
+                        ) => fail("unexpected event on complex GREASE + non-minimal request"),
                 }
             }
             off = end
@@ -1593,7 +1615,7 @@ fn check_decode_err(section: Bytes, max_size: u64, expected: qpack.QpackError, l
     let mut fields = qpack.empty_fields()
     match qpack.decode_section(section, 0, list.len(section), max_size, mut fields) {
         Error(e) if e == expected => (),
-        _ => fail("expected QPACK section error for \(label)"),
+        Ok(..) | Error(..) => fail("expected QPACK section error for \(label)"),
     }
 }
 

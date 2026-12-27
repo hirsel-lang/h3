@@ -1000,7 +1000,7 @@ fn static_refused(wire: Bytes, max: u64, expected: qpack.QpackError) {
     let mut fields = qpack.empty_fields()
     match qpack.decode_section(wire, 0, list.len(wire), max, mut fields) {
         Error(e) if e == expected => (),
-        _ => fail("a field section was not refused with its RFC 9204 error"),
+        Ok(..) | Error(..) => fail("a field section was not refused with its RFC 9204 error"),
     }
 }
 
@@ -1211,7 +1211,7 @@ fn reviewed_qpack_decoder(wire: Bytes, ends: Bytes) -> (u8, Bytes, u64) {
         } else {
             (0u8, reviewed_consumed(n), partials)
         },
-        _ => (9u8, b"", partials),
+        Ok(..) | Error(..) => (9u8, b"", partials),
     }
 }
 
@@ -1246,7 +1246,7 @@ fn reviewed_qpack_encoder(wire: Bytes, ends: Bytes) -> (u8, Bytes, u64) {
     }
     match whole {
         Ok(n) if n == consumed && n == size => (0u8, reviewed_consumed(n), 0),
-        _ => (9u8, b"", 0),
+        Ok(..) | Error(..) => (9u8, b"", 0),
     }
 }
 
