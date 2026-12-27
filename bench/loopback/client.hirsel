@@ -241,7 +241,13 @@ fn trial(
                 },
                 EarlyDataRejected(_) => return Error("early data rejected"),
                 Closed(..) => return Error("peer closed before completion"),
-                _ => (),
+                quic.Opened(..)
+                    | quic.Readable(..)
+                    | quic.Writable(..)
+                    | quic.Acked(..)
+                    | quic.Reset(..)
+                    | quic.Datagram(..)
+                    | quic.DatagramRoomChanged(..) => (),
             }
             if let Some(mut h) = live {
                 result.unwrap(h3.receive_event(mut h, mut e, ev, mut events))

@@ -109,7 +109,16 @@ fn serve(n: Net, clock: Clock, r: Random, out: Stdout, data: Dir, port: u16, tic
                     active = None
                     continue
                 },
-                _ => (),
+                quic.Opened(..)
+                    | quic.Readable(..)
+                    | quic.EarlyDataRejected(..)
+                    | quic.Writable(..)
+                    | quic.Acked(..)
+                    | quic.Reset(..)
+                    | quic.Stopped(..)
+                    | quic.Datagram(..)
+                    | quic.DatagramRoomChanged(..)
+                    | quic.Closed(..) => (),
             }
             if let Some(mut h) = live {
                 if let Connected(..) = ev {

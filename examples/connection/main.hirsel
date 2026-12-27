@@ -113,7 +113,15 @@ fn turn(mut s: Side, clock: Clock) -> Result[(), h3.Error] waits {
             Closed(..) => {
                 s.closed = true
             },
-            _ => (),
+            quic.Opened(..)
+                | quic.Readable(..)
+                | quic.EarlyDataRejected(..)
+                | quic.Writable(..)
+                | quic.Acked(..)
+                | quic.Reset(..)
+                | quic.Stopped(..)
+                | quic.Datagram(..)
+                | quic.DatagramRoomChanged(..) => (),
         }
     }
     if let Some(mut h) = s.h {
@@ -181,7 +189,12 @@ pub fn exchange(n: Net, clock: Clock, random: Random) -> Result[(u16, Bytes), h3
                         let _ = h3.read_data(mut h, mut client.q, id, mut body, mut more)
                             ?=> |_| Message
                     },
-                    _ => (),
+                    h3.Requested(..)
+                        | h3.Informational(..)
+                        | h3.Trailers(..)
+                        | h3.Finished(..)
+                        | h3.Cancelled(..)
+                        | h3.Goaway(..) => (),
                 }
             }
         }

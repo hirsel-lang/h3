@@ -248,7 +248,7 @@ fn handle(mut s: Side, mut h: h3.Connection, take first: List[h3.Event], out: St
                         }
                     }
                 },
-                _ => (),
+                h3.Informational(..) | h3.Goaway(..) => (),
             }
         }
         batch = take more
@@ -287,11 +287,30 @@ fn turn(mut s: Side, mut live: Option[h3.Connection], clock: Clock, out: Stdout)
                     Transport(code: code, ..) => say(out, "closed transport \(code)"),
                     Application(code: code) => say(out, "closed application \(code)"),
                     Refused(Pin) => say(out, "closed pin"),
-                    _ => say(out, "closed other"),
+                    quic.Transport(..)
+                        | quic.Application(..)
+                        | quic.Idle
+                        | quic.Reset
+                        | quic.Refused(
+                            quic.Version
+                                | quic.Alpn
+                                | quic.Pin
+                                | quic.Limit(..)
+                                | quic.Token
+                                | quic.Certificate,
+                        ) => say(out, "closed other"),
                 }
                 s.ended = true
             },
-            _ => (),
+            quic.Opened(..)
+                | quic.Readable(..)
+                | quic.EarlyDataRejected(..)
+                | quic.Writable(..)
+                | quic.Acked(..)
+                | quic.Reset(..)
+                | quic.Stopped(..)
+                | quic.Datagram(..)
+                | quic.DatagramRoomChanged(..) => (),
         }
     }
     if let Some(mut h) = live {

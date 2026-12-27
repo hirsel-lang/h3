@@ -118,7 +118,13 @@ fn generation(id: quic.handshake.Identity, random: Random) -> Result[Generation,
     let matches = match (alg, std.x509_key.read(chain[0])) {
         (P256, P256(point)) => p256.verify(point, content, signature),
         (Ed25519, Ed25519(point)) => ed25519.verify(point, content, signature),
-        _ => false,
+        (
+            Ed25519 | P256 | Rs256 | MlDsa65,
+            std.x509_key.P256(..)
+                | std.x509_key.P384(..)
+                | std.x509_key.Invalid
+                | std.x509_key.Ed25519(..)
+        ) => false,
     }
     if !matches {
         return Error(Identity)
@@ -261,7 +267,7 @@ fn drain_units(
             failed = true
             0xffffffffffffffffu64
         },
-        _ => return Error(UnitLost),
+        Ok(Online(..) | Exited | StopAt(..)) | Error(..) => return Error(UnitLost),
     }
     let deadline = order.min(until, int.saturating_add(host.mono_ns(clock), limits.drain_ns))
     for member in members {
@@ -275,7 +281,7 @@ fn drain_units(
             Ok(Exited) => {
                 remaining -= 1
             },
-            Ok(_) => (),
+            Ok(Online(..) | StopAt(..)) => (),
             Error(_) => break,
         }
     }
@@ -300,7 +306,7 @@ fn drain_units(
             Ok(Expired) => {
                 expired = true
             },
-            _ => {
+            Ok(Drained | Expired | Lost) | Error(Failed(..) | Cancelled(..)) => {
                 failed = true
             },
         }
@@ -395,7 +401,8 @@ pub fn serve[X: cross, S](
         match conn.receive_until(rx, At(clock, start_by)) {
             Ok(Online(take member)) => list.push(mut members, take member),
             Error(Empty) => return Error(Timeout),
-            _ => return Error(Startup),
+            Ok(Online(..) | Exited | StopAt(..))
+                | Error(Empty | Closed | Capacity(..)) => return Error(Startup),
         }
     }
     let watch = Stop(stop: take stop, events: conn.client(tx))
@@ -671,7 +678,31 @@ fn run_member[X: cross, S](take launch: Launch[X, S]) -> Outcome waits {
                 // drive can retire the handle before dispatch delivers its pending Closed.
                 match h3.begin_shutdown(mut sessions.live[i].h, mut e) {
                     Ok(()) | Error(Transport(UnknownConnection)) => (),
-                    Error(_) => return Lost,
+                    Error(
+                        h3.Configuration
+                            | h3.State
+                            | h3.Message
+                            | h3.Capacity
+                            | h3.Transport(
+                                quic.Config
+                                    | quic.RetrySetting(..)
+                                    | quic.AckSetting(..)
+                                    | quic.PathSetting(..)
+                                    | quic.Capacity(..)
+                                    | quic.CidSetting(..)
+                                    | quic.CidExhausted
+                                    | quic.ReceiveWindow
+                                    | quic.Limit
+                                    | quic.Handshake(..)
+                                    | quic.UnknownConnection
+                                    | quic.UnknownStream
+                                    | quic.StreamState
+                                    | StreamReset(..)
+                                    | quic.TooLarge(..)
+                                    | quic.Unsupported
+                                    | quic.Path(..),
+                            ),
+                    ) => return Lost,
                 }
             }
         }

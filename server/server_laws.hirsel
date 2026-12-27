@@ -100,7 +100,11 @@ fn answer_request(
         },
         Finished(id) => finish_request(state, mut h, mut e, id)?,
         Cancelled(id, _) => h3.release(mut h, mut e, id)?,
-        _ => (),
+        h3.Informational(..)
+            | h3.Responded(..)
+            | h3.Body(..)
+            | h3.Trailers(..)
+            | h3.Goaway(..) => (),
     }
     Ok(())
 }
@@ -189,7 +193,29 @@ fn reclaim(take target: (Net, Addr)) -> bool waits {
     match h3_server.bind(n, address, group_limits(2)) {
         Ok(take group) => h3_server.local_addr(group) == address,
         Error(Network(InUse)) => false,
-        Error(_) => fail("unexpected bind refusal after shutdown"),
+        Error(
+            h3_server.InvalidLimits
+                | h3_server.Identity
+                | h3_server.Network(
+                    Denied
+                        | Refused
+                        | Unreachable
+                        | InUse
+                        | Reset
+                        | TimedOut
+                        | Aborted
+                        | Other(..)
+                        | Tls(..)
+                        | BoundNotListening(..)
+                        | Oversize(..)
+                        | Exhausted
+                        | NoSpace,
+                )
+                | h3_server.NoRoom
+                | h3_server.Startup
+                | h3_server.UnitLost
+                | h3_server.Timeout,
+        ) => fail("unexpected bind refusal after shutdown"),
     }
 }
 
@@ -279,7 +305,16 @@ fn rolls_back_partial_group(
         match result.unwrap(task.join(take server)) {
             Error(Startup) if i < 2 => (),
             Error(NoRoom) if i == 2 => (),
-            _ => fail("expected a refusal for the second member"),
+            Ok(..)
+                | Error(
+                    h3_server.InvalidLimits
+                        | h3_server.Identity
+                        | h3_server.Network(..)
+                        | h3_server.NoRoom
+                        | h3_server.Startup
+                        | h3_server.UnitLost
+                        | h3_server.Timeout,
+                ) => fail("expected a refusal for the second member"),
         }
         assert(cores.available(reserved) == 2)
         rebind(n, tasks, clock, address)
