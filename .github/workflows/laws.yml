@@ -96,6 +96,16 @@ jobs:
         hirsel.ai/h3_server@5/laws/wakes_for_an_unacked_reply_and_an_idle_sibling
         hirsel.ai/h3_server@5/laws/wakes_parked_members_for_packets_connections_and_shutdown
         local/h3_connection@0/laws/one_connection_is_served_without_the_server_package
+        hirsel.ai/h3@6/h3/prefix_accounting_and_encoder_reservation_stay_bounded
+        hirsel.ai/h3@6/laws/active_priority_changes_preserve_fifo_and_sorted_order_after_removal
+        hirsel.ai/h3@6/laws/blocked_bursts_retry_in_arrival_order_after_cancellations
+        hirsel.ai/h3@6/laws/large_encoder_instructions_grow_only_as_input_arrives
+        hirsel.ai/h3@6/laws/settings_duplicates_use_the_whole_identifier_and_require_a_value
+        hirsel.ai/h3@6/laws/static_section_string_choices
+        hirsel.ai/h3@6/laws/static_section_string_prefix_boundaries
+        hirsel.ai/h3@6/qpack/direct_encode_matches_headed_across_prefix_boundaries
+        hirsel.ai/h3@6/qpack/huffman_lengths_match_field_coding
+        hirsel.ai/h3@6/qpack/inline_prefix_matches_field_coding
       floors: '{". --grant Tasks": 50, "server --grant Tasks --grant Cores=2 --grant Random --grant Clock --grant Net": 13, "examples/connection --grant Random --grant Clock --grant Net": 1}'
 
   released-toolchain:
