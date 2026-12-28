@@ -27,10 +27,10 @@ pkg_v1.Workspace(
                 Published(
                     package: "hirsel.ai/http_wire",
                     major: 1,
-                    root: "sha256:fc76d77f9afed28cbf88cf959aa3873ade6f301580f94eb49f4ef36ae4c6f3d5",
+                    root: "sha256:bb7506bcb117ad4461ebfc82d2c8a72e66bb051e628ec49d058ccdea97c37681",
                     locator: Git(
                         url: "https://github.com/hirsel-lang/http_wire",
-                        rev: "295639a805a58e9aa93c3388214c38c1db159fca",
+                        rev: "b0bf291f084ab43df9cb9dbdf85d5b8134ee6d66",
                         reference: None,
                         dir: None,
                     ),
