@@ -350,6 +350,7 @@ fn peer_socket(n: Net) -> UdpSocket waits {
         send_bytes: 0,
         busy_poll_us: 0,
         stamps: None,
+        reuse_port: false,
     )
     result.unwrap(host.udp_open(n, false, opts))
 }

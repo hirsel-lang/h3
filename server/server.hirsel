@@ -77,6 +77,7 @@ pub fn bind(n: Net, address: Addr, limits: ServerLimits) -> Result[Group, Server
         send_bytes: 0,
         busy_poll_us: 0,
         stamps: None,
+        reuse_port: false,
     )
     let mut sockets: List[UdpSocket] = list.with_capacity(limits.units)
     let bound = if limits.units == 1 {

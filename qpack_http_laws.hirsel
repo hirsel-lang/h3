@@ -364,6 +364,7 @@ fn reordered_udp(tasks: Tasks, delays: List[bool]) -> (Task[()], UdpSocket, UdpS
         send_bytes: 0,
         busy_poll_us: 0,
         stamps: None,
+        reuse_port: false,
     )
     let (take outgoing, _) = result.unwrap(host.udp_bind(net, CLIENT, opts))
     let (take incoming, _) = result.unwrap(host.udp_bind(net, SERVER, opts))
