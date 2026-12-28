@@ -84,7 +84,7 @@ fn bind(n: Net, port: u16) -> UdpSocket waits {
             send_bytes: 4194304,
             busy_poll_us: 0,
             stamps: None,
-        reuse_port: false,
+            reuse_port: false,
         ),
     ))
     take sock
