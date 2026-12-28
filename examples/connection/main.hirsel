@@ -47,7 +47,8 @@ fn transport() -> quic.TransportConfig {
         send_bytes: 65536,
         flow: quic.flow_defaults(),
         alpn: take alpn,
-        client_pins: None,
+        client_trust: None,
+        certificates: quic.handshake.certificate_defaults(),
     )
 }
 
@@ -152,7 +153,7 @@ pub fn exchange(n: Net, clock: Clock, random: Random) -> Result[(u16, Bytes), h3
         host.mono_ns(clock),
         address,
         "localhost",
-        take pins,
+        Pins(take pins),
         None,
         transport(),
     )

@@ -30,7 +30,8 @@ fn transport() -> quic.TransportConfig {
         send_bytes: 65536,
         flow: quic.flow_defaults(),
         alpn: take alpn,
-        client_pins: None,
+        client_trust: None,
+        certificates: quic.handshake.certificate_defaults(),
     )
 }
 
@@ -97,7 +98,7 @@ fn peers_with_transport(take tuning: quic.TransportConfig) -> (Side, Side) {
     let mut pins: List[quic.handshake.Pin] = list.with_capacity(1)
     list.push(mut pins, Cert(old_digest()))
     let _ = result
-        .unwrap(quic.connect(mut client, 0, SERVER, "server", take pins, None, take tuning))
+        .unwrap(quic.connect(mut client, 0, SERVER, "server", Pins(take pins), None, take tuning))
     (init_side(take client), init_side(take server))
 }
 

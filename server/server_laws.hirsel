@@ -363,7 +363,7 @@ fn dial(n: Net, clock: Clock, address: Addr, index: u64, base: u64) -> Peer wait
         list.push(mut pins, Cert(old_digest()))
         let now = host.mono_ns(clock)
         let _ = result
-            .unwrap(quic.connect(mut e, now, address, "server", take pins, None, transport()))
+            .unwrap(quic.connect(mut e, now, address, "server", Pins(take pins), None, transport()))
         let mut wire: Bytes = list.with_capacity(1536)
         let mut output: List[quic.Output] = list.with_capacity(2)
         let _ = quic.poll(mut e, mut wire, mut output, now)

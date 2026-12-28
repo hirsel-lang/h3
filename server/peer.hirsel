@@ -38,7 +38,8 @@ fn transport() -> quic.TransportConfig {
         send_bytes: 65536,
         flow: quic.flow_defaults(),
         alpn: take alpn,
-        client_pins: None,
+        client_trust: None,
+        certificates: quic.handshake.certificate_defaults(),
     )
 }
 
