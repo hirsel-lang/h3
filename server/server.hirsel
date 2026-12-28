@@ -105,7 +105,7 @@ fn fresh_key(random: Random, policy: String) -> Result[Secret[Bytes], ServerErro
 }
 
 fn generation(id: quic.handshake.Identity, random: Random) -> Result[Generation, ServerError] {
-    if !quic.handshake.identity_fits(id) {
+    if !quic.handshake.identity_fits(id, quic.handshake.certificate_defaults()) {
         return Error(Identity)
     }
     let quic.handshake.Identity(chain, key, alg) = id
