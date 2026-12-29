@@ -78,6 +78,7 @@ jobs:
         hirsel.ai/h3@6/laws/rfc_9204_qpack_differential_and_adversarial_fuzz_oracle
         hirsel.ai/h3@6/laws/seeded_peer_never_exceeds_qpack_bounds
         hirsel.ai/h3@6/laws/simultaneous_large_uploads_all_finish_under_tight_windows
+        hirsel.ai/h3@6/laws/split_data_heads_and_prefilled_reads_preserve_body_boundaries
         hirsel.ai/h3@6/laws/static_lookup_matches_linear_scan
         hirsel.ai/h3@6/laws/stopping_an_upload_preserves_only_complete_responses
         hirsel.ai/h3@6/laws/writes_that_cross_the_peers_stop_are_dropped_before_cancelled
