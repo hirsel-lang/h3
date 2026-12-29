@@ -985,6 +985,49 @@ fn body_is_reported_only_when_there_is_more_to_read() -> Result[(), ()] {
     Ok(())
 }
 
+@test
+fn split_data_heads_and_prefilled_reads_preserve_body_boundaries() -> Result[(), ()] {
+    for width in [1u64, 2u64, 4u64, 8u64] {
+        let (c0, s0) = peers()
+        let mut client = take c0
+        let mut server = take s0
+        settle(mut client, mut server, 1)
+        let id = open_upload(mut client, mut server)
+        let mut head: Bytes = list.new()
+        push_non_minimal_varint(wire.FRAME_DATA, width, mut head)
+        push_non_minimal_varint(3, width, mut head)
+        let cut = list.len(head) - 1
+        raw_send(mut client, id, list.slice(head, 0, cut), false)
+        settle(mut client, mut server, 2000000)
+        assert(list.is_empty(server.events))
+        raw_send(mut client, id, list.slice(head, cut, cut + 1), false)
+        settle(mut client, mut server, 3000000)
+        assert(only_body(server) == Some(3))
+        list.clear(mut server.events)
+        let mut out: Bytes = list.with_capacity(6)
+        list.append(mut out, b"++")
+        assert(read_body(mut server, id, mut out) == 0)
+        assert(out == b"++" && list.is_empty(server.events))
+        let mut rest = clone(b"abc\x00\x00")
+        list.append(mut rest, head)
+        list.append(mut rest, b"def")
+        raw_send(mut client, id, rest, true)
+        settle(mut client, mut server, 4000000)
+        assert(only_body(server) == Some(3))
+        list.clear(mut server.events)
+        assert(read_body(mut server, id, mut out) == 4)
+        assert(out == b"++abcd" && only_body(server) == Some(2))
+        list.clear(mut server.events)
+        list.clear(mut out)
+        assert(read_body(mut server, id, mut out) == 2)
+        assert(out == b"ef" && list.len(server.events) == 1 && finished(server, id))
+        list.clear(mut server.events)
+        assert(read_body(mut server, id, mut out) == 0)
+        assert(out == b"ef" && list.is_empty(server.events))
+    }
+    Ok(())
+}
+
 fn said(side: Side) -> List[String] {
     let mut out: List[String] = list.new()
     for ev in side.events {
