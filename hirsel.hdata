@@ -4,6 +4,7 @@ pkg_v1.Workspace(
         name: "hirsel.ai/h3",
         version: "6.0.3",
         min_hirsel: "0.6.0",
+        license: Some("MIT AND BSD-3-Clause"),
         description: Some(
             "HTTP/3 request streams, bounded QPACK, and extensible HTTP priorities over QUIC.",
         ),
@@ -20,6 +21,7 @@ pkg_v1.Workspace(
             ("control.hirsel", "control"),
             ("connection.hirsel", "h3"),
         ],
+        assets: Some(["NOTICES.md"]),
         dependencies: [
             ("std", Toolchain(package: "std", major: 1, authority: [])),
             (
