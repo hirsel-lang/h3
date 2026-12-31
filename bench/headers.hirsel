@@ -59,7 +59,7 @@ fn upstream_bytes(cap: u64) -> (u64, u64) {
     (header_bytes, instruction_bytes)
 }
 
-pub fn main(out: Stdout) -> Result[(), Exit] waits {
+pub fn main(out: Stdout) -> Result[(), Exit] {
     for cap in [0u64, 4096u64] {
         let (headers, instructions) = upstream_bytes(cap)
         result

@@ -63,13 +63,13 @@ fn fixture(k: u64) -> Bytes {
     take b
 }
 
-fn read_file(dir: Dir, path: String) -> Bytes waits {
+fn read_file(dir: Dir, path: String) -> Bytes {
     let mut b: Bytes = list.new()
     result.unwrap(std.file.read(dir, mut b, path))
     take b
 }
 
-fn bind(n: Net, port: u16) -> UdpSocket waits {
+fn bind(n: Net, port: u16) -> UdpSocket {
     let (
         take sock,
         _,
@@ -97,7 +97,7 @@ pub fn main(
     out: Stdout,
     data: Dir,
     a: Args,
-) -> Result[(), Exit] waits {
+) -> Result[(), Exit] {
     let mode = argument(a, 0)
     if mode == "fixtures" {
         for k in 0u64 .. SHORTS + 1 {

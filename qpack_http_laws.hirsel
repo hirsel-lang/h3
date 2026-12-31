@@ -318,7 +318,7 @@ fn collect_packets(
     n
 }
 
-fn receive_packet(mut side: Side, from: Addr, mut socket: UdpSocket, now: u64) waits {
+fn receive_packet(mut side: Side, from: Addr, mut socket: UdpSocket, now: u64) {
     let mut data: Bytes = list.with_capacity(1536)
     let mut packets: List[UdpPacket] = list.with_capacity(1)
     assert(result.unwrap(host.udp_recv(mut socket, mut data, mut packets, Never)) == 1)
@@ -331,7 +331,7 @@ fn receive_packet(mut side: Side, from: Addr, mut socket: UdpSocket, now: u64) w
     }
 }
 
-fn reordered_udp(tasks: Tasks, delays: List[bool]) -> (Task[()], UdpSocket, UdpSocket) waits {
+fn reordered_udp(tasks: Tasks, delays: List[bool]) -> (Task[()], UdpSocket, UdpSocket) {
     let (take world, clock) = std.sim.world.new(42, 0, 0)
     let mut cfg = std.sim.udp.defaults()
     cfg.reorder = 500000
@@ -377,7 +377,7 @@ fn reordered_udp(tasks: Tasks, delays: List[bool]) -> (Task[()], UdpSocket, UdpS
 @test
 fn qpack_reordered_inserts_evict_and_release_blocked_requests(
     tasks: Tasks,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let mut delays: List[bool] = list.new()
     for _ in 0u64 .. 8 {
         list.push(mut delays, true)
@@ -494,7 +494,7 @@ fn consume_shutdown_response(
 @test
 fn client_shutdown_drains_blocked_responses_and_identifies_unprocessed_requests(
     tasks: Tasks,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     for late_control in [false, true] {
         let mut delays: List[bool] = list.new()
         // Accepted requests, first GOAWAY, fast reply, late requests, final

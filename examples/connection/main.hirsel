@@ -101,7 +101,7 @@ fn side(take q: quic.Endpoint, take socket: UdpSocket, client: bool) -> Side {
     )
 }
 
-fn turn(mut s: Side, clock: Clock) -> Result[(), h3.Error] waits {
+fn turn(mut s: Side, clock: Clock) -> Result[(), h3.Error] {
     list.clear(mut s.events)
     list.clear(mut s.out)
     let wake = host.mono_ns(clock) + ROUND_NS
@@ -134,7 +134,7 @@ fn turn(mut s: Side, clock: Clock) -> Result[(), h3.Error] waits {
 
 /// Serve one HTTP/3 connection on loopback and return the status and body its client read.
 /// The server then drains the connection with both GOAWAYs.
-pub fn exchange(n: Net, clock: Clock, random: Random) -> Result[(u16, Bytes), h3.Error] waits {
+pub fn exchange(n: Net, clock: Clock, random: Random) -> Result[(u16, Bytes), h3.Error] {
     let (
         take socket,
         address,
@@ -229,7 +229,7 @@ pub fn exchange(n: Net, clock: Clock, random: Random) -> Result[(u16, Bytes), h3
     Ok((status, take body))
 }
 
-pub fn main(n: Net, clock: Clock, random: Random) -> Result[(), Exit] waits {
+pub fn main(n: Net, clock: Clock, random: Random) -> Result[(), Exit] {
     let Ok((200, take body)) = exchange(n, clock, random) else {
         return Error(Exit(status: 1))
     }

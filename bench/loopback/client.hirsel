@@ -143,7 +143,7 @@ fn trial(
     mode: String,
     expected: List[Bytes],
     take ticket: Option[quic.handshake.ClientSession],
-) -> Result[(Trial, Option[quic.handshake.ClientSession]), String] waits {
+) -> Result[(Trial, Option[quic.handshake.ClientSession]), String] {
     let mut sock = bind(n, 0)
     let mut e = result.unwrap(quic.endpoint(r, config(r), list.new()))
     let mut pins: List[quic.handshake.Pin] = list.with_capacity(1)
@@ -318,7 +318,7 @@ fn client(
     pin: Inline[u8, 32],
     warm: u64,
     repeats: u64,
-) -> Result[(), Exit] waits {
+) -> Result[(), Exit] {
     let mut expected: List[Bytes] = list.new()
     for k in 0u64 .. SHORTS + 1 {
         if k == 0 && (mode == "fresh" || mode == "early") {

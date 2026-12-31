@@ -56,7 +56,7 @@ pub fn local_addr(group: Group) -> Addr noalloc {
 }
 
 /// Bind once. NET-16 provides the same single socket without steering for one unit.
-pub fn bind(n: Net, address: Addr, limits: ServerLimits) -> Result[Group, ServerError] waits {
+pub fn bind(n: Net, address: Addr, limits: ServerLimits) -> Result[Group, ServerError] {
     let slots = limits.queue_per_unit
     if limits.units == 0
         || limits.units > 65535
@@ -161,14 +161,14 @@ type Launch[X: cross, S]: cross {
     life: Client[()],
     events: Client[Notice],
     seed: X,
-    make: fn(take X, u64) -> Option[(Options, S)] waits,
+    make: fn(take X, u64) -> Option[(Options, S)],
     handler: fn(
         mut S,
         quic.ConnectionHandle,
         mut h3.Connection,
         mut quic.Endpoint,
         h3.Event,
-    ) -> Result[(), h3.Error] waits
+    ) -> Result[(), h3.Error]
 }
 
 type Watch: send {
@@ -187,7 +187,7 @@ resource type Lifetime {
     }
 }
 
-fn watch_unit(take watch: Watch) -> bool waits {
+fn watch_unit(take watch: Watch) -> bool {
     let active = result.is_ok(conn.receive(watch.life))
     let _ = conn.send(watch.events, Exited)
     active
@@ -228,7 +228,7 @@ fn report(mut lines: String, mut seen: u64, causes: Causes, limit: u64) {
     }
 }
 
-fn write_reports(take job: (Stderr, String, Sender[()])) waits {
+fn write_reports(take job: (Stderr, String, Sender[()])) {
     let (err, take lines, take done) = take job
     let _ = stderr.write(err, lines)
     let _ = channel.try_send(done, ())
@@ -239,7 +239,7 @@ type Stop: send {
     events: Client[Notice]
 }
 
-fn watch_stop(take watch: Stop) waits {
+fn watch_stop(take watch: Stop) {
     if let Ok(until) = channel.receive(watch.stop) {
         let at = match until {
             At(_, t) => t,
@@ -258,7 +258,7 @@ fn drain_units(
     tasks: Tasks,
     err: Stderr,
     limits: ServerLimits,
-) -> Result[(), ServerError] waits {
+) -> Result[(), ServerError] {
     let mut remaining = list.len(units)
     let mut failed = false
     let until = match conn.receive(events) {
@@ -342,15 +342,15 @@ pub fn serve[X: cross, S](
     take identity: quic.handshake.Identity,
     take control: Control,
     take seeds: List[X],
-    make: fn(take X, u64) -> Option[(Options, S)] waits,
+    make: fn(take X, u64) -> Option[(Options, S)],
     handler: fn(
         mut S,
         quic.ConnectionHandle,
         mut h3.Connection,
         mut quic.Endpoint,
         h3.Event,
-    ) -> Result[(), h3.Error] waits,
-) -> Result[(), ServerError] waits {
+    ) -> Result[(), h3.Error],
+) -> Result[(), ServerError] {
     let Group(limits, sockets: take sockets, ..) = take group
     if list.len(seeds) != limits.units {
         return Error(InvalidLimits)
@@ -393,7 +393,7 @@ pub fn serve[X: cross, S](
             make,
             handler,
         )
-        let run: fn(take Launch[X, S]) -> Outcome waits = run_member
+        let run: fn(take Launch[X, S]) -> Outcome = run_member
         let child = match placement {
             None => task.try_spawn_unit(tasks, bytes limits.unit_bytes, take launch, run),
             Some(c) => task.try_spawn_unit_on(tasks, c, bytes limits.unit_bytes, take launch, run),
@@ -496,8 +496,8 @@ fn dispatch[S](
         mut h3.Connection,
         mut quic.Endpoint,
         h3.Event,
-    ) -> Result[(), h3.Error] waits,
-) waits {
+    ) -> Result[(), h3.Error],
+) {
     for i in 0u64 .. list.len(input) {
         let c = owner(input[i])
         if let Connected(alpn: alpn, ..) = input[i] {
@@ -586,7 +586,7 @@ fn advance_shutdown(mut sessions: Sessions, mut e: quic.Endpoint) {
     }
 }
 
-fn run_member[X: cross, S](take launch: Launch[X, S]) -> Outcome waits {
+fn run_member[X: cross, S](take launch: Launch[X, S]) -> Outcome {
     let Launch(
         socket: take bound,
         index,

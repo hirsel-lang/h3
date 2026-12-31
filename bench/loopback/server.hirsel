@@ -1,4 +1,4 @@
-fn listener(clock: Clock, r: Random, data: Dir, tickets: bool) -> quic.Endpoint waits {
+fn listener(clock: Clock, r: Random, data: Dir, tickets: bool) -> quic.Endpoint {
     let mut chain: List[Bytes] = list.with_capacity(1)
     list.push(mut chain, read_file(data, "certs/cert.der"))
     let key = result.unwrap(secret.seal(read_file(data, "certs/key.der"), "tls_serve"))
@@ -64,7 +64,7 @@ fn answer(
     fail("unknown fixture")
 }
 
-fn serve(n: Net, clock: Clock, r: Random, out: Stdout, data: Dir, port: u16, tickets: bool) waits {
+fn serve(n: Net, clock: Clock, r: Random, out: Stdout, data: Dir, port: u16, tickets: bool) {
     let mut e = listener(clock, r, data, tickets)
     let mut bodies: List[Shared[Bytes]] = list.new()
     for k in 0u64 .. SHORTS + 1 {

@@ -29,12 +29,12 @@ type Side {
     ended: bool
 }
 
-fn say(out: Stdout, line: String) waits {
+fn say(out: Stdout, line: String) {
     result.unwrap(stdout.write(out, line))
     result.unwrap(stdout.write(out, "\n"))
 }
 
-fn say_fields(out: Stdout, tag: String, fields: h3.qpack.Fields, from: u64) waits {
+fn say_fields(out: Stdout, tag: String, fields: h3.qpack.Fields, from: u64) {
     for i in from .. h3.qpack.count(fields) {
         let mut line = string.from(tag)
         string.push(mut line, " ")
@@ -92,7 +92,7 @@ fn transport() -> quic.TransportConfig {
     )
 }
 
-fn identity(certs: Dir) -> quic.handshake.Identity waits {
+fn identity(certs: Dir) -> quic.handshake.Identity {
     let mut cert: Bytes = list.new()
     result.unwrap(std.file.read(certs, mut cert, "cert.der"))
     let mut key_der: Bytes = list.new()
@@ -151,7 +151,7 @@ fn payload(body: Bytes) -> quic.PayloadSlice {
 }
 
 /// Report a finished response and forget its exchange.
-fn report(mut s: Side, i: u64, out: Stdout) waits {
+fn report(mut s: Side, i: u64, out: Stdout) {
     let x = list.remove(mut s.exchanges, i)
     let mut line = string.from("body \(list.len(x.body)) ")
     let digest = std.sha256.hash(x.body)
@@ -196,7 +196,7 @@ fn regular(request: h3.message.Request) -> h3.qpack.Fields {
     take out
 }
 
-fn handle(mut s: Side, mut h: h3.Connection, take first: List[h3.Event], out: Stdout) waits {
+fn handle(mut s: Side, mut h: h3.Connection, take first: List[h3.Event], out: Stdout) {
     let mut batch = take first
     while list.len(batch) > 0 {
         let mut more: List[h3.Event] = list.new()
@@ -273,7 +273,7 @@ fn finish_answers(mut s: Side, mut h: h3.Connection) {
     }
 }
 
-fn turn(mut s: Side, mut live: Option[h3.Connection], clock: Clock, out: Stdout) waits {
+fn turn(mut s: Side, mut live: Option[h3.Connection], clock: Clock, out: Stdout) {
     let mut events: List[quic.Event] = list.new()
     let wake = host.mono_ns(clock) + SECOND / 100
     result.unwrap(quic.drive(mut s.q, clock, mut s.socket, mut events, wake))
@@ -334,7 +334,7 @@ pub fn main(
     out: Stdout,
     certs: Dir,
     a: Args,
-) -> Result[(), Exit] waits {
+) -> Result[(), Exit] {
     let client = argument(a, 0) == "client"
     let (
         take socket,

@@ -5,7 +5,7 @@ fn one_connection_is_served_without_the_server_package(
     n: Net,
     clock: Clock,
     random: Random,
-) -> Result[(), h3.Error] waits {
+) -> Result[(), h3.Error] {
     let (status, take body) = main.exchange(n, clock, random)?
     assert(status == 200 && body == b"one connection")
     Ok(())

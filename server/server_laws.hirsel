@@ -24,7 +24,7 @@ type Local {
     exhaust: bool
 }
 
-fn make_member(take seed: Seed, index: u64) -> Option[(h3_server.Options, Local)] waits {
+fn make_member(take seed: Seed, index: u64) -> Option[(h3_server.Options, Local)] {
     assert(seed.expected == index)
     let mut t = transport()
     let mut lose = false
@@ -74,7 +74,7 @@ fn answer_request(
     mut h: h3.Connection,
     mut e: quic.Endpoint,
     event: h3.Event,
-) -> Result[(), h3.Error] waits {
+) -> Result[(), h3.Error] {
     match event {
         Requested(id, r, end) => {
             if state.exhaust {
@@ -119,7 +119,7 @@ type Job: send {
     seeds: List[Seed]
 }
 
-fn run_group(take job: Job) -> Result[(), h3_server.ServerError] waits {
+fn run_group(take job: Job) -> Result[(), h3_server.ServerError] {
     let Job(
         group: take group,
         err,
@@ -164,7 +164,7 @@ fn launch(
     limits: h3_server.ServerLimits,
     take last: Action,
     take placement: Option[Cores],
-) -> Running waits {
+) -> Running {
     let group = result.unwrap(h3_server.bind(n, std.net.localhost(0), limits))
     let address = h3_server.local_addr(group)
     let (take ready, take started): (Sender[()], Receiver[()]) = channel.new(1)
@@ -188,7 +188,7 @@ fn launch(
     Running(address, ready: take started, stop: take shutdown, server: take server)
 }
 
-fn reclaim(take target: (Net, Addr)) -> bool waits {
+fn reclaim(take target: (Net, Addr)) -> bool {
     let (n, address) = target
     match h3_server.bind(n, address, group_limits(2)) {
         Ok(take group) => h3_server.local_addr(group) == address,
@@ -221,7 +221,7 @@ fn reclaim(take target: (Net, Addr)) -> bool waits {
 
 /// NET-16 retires a member on the intake's next turn. NET-17 permits InUse
 /// until the kernel has released the last poll reference.
-fn rebind(n: Net, tasks: Tasks, clock: Clock, address: Addr) waits {
+fn rebind(n: Net, tasks: Tasks, clock: Clock, address: Addr) {
     let until = host.mono_ns(clock) + SECOND
     while host.mono_ns(clock) < until {
         if result.unwrap(task.join(task.spawn(tasks, bytes 1048576, (n, address), reclaim))) {
@@ -237,7 +237,7 @@ fn waits_for_last_factory(
     clock: Clock,
     tasks: Tasks,
     random: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (
         take tx,
         take rx,
@@ -270,7 +270,7 @@ fn rolls_back_partial_group(
     clock: Clock,
     tasks: Tasks,
     random: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     for i in 0u64 .. 3 {
         let act: Action = if i == 0 {
             Refuse
@@ -342,7 +342,7 @@ fn target(initial: Bytes) -> u64 {
     bit
 }
 
-fn peer_socket(n: Net) -> UdpSocket waits {
+fn peer_socket(n: Net) -> UdpSocket {
     let opts = UdpOptions(
         slots: 32,
         slot_bytes: 1536,
@@ -355,7 +355,7 @@ fn peer_socket(n: Net) -> UdpSocket waits {
     result.unwrap(host.udp_open(n, false, opts))
 }
 
-fn dial(n: Net, clock: Clock, address: Addr, index: u64, base: u64) -> Peer waits {
+fn dial(n: Net, clock: Clock, address: Addr, index: u64, base: u64) -> Peer {
     let mut socket = peer_socket(n)
     let until = host.mono_ns(clock) + 5 * SECOND
     for seed in base .. (base + 32) {
@@ -380,7 +380,7 @@ fn dial(n: Net, clock: Clock, address: Addr, index: u64, base: u64) -> Peer wait
     fail("no Initial for member")
 }
 
-fn turn(mut peer: Peer) waits {
+fn turn(mut peer: Peer) {
     let now = host.mono_ns(peer.clock)
     if now >= peer.until {
         fail("peer deadline")
@@ -408,7 +408,7 @@ fn turn(mut peer: Peer) waits {
     }
 }
 
-fn online(n: Net, clock: Clock, address: Addr, index: u64) -> Peer waits {
+fn online(n: Net, clock: Clock, address: Addr, index: u64) -> Peer {
     let mut peer = dial(n, clock, address, index, 40)
     while peer.side.handle == None {
         turn(mut peer)
@@ -421,7 +421,7 @@ fn online(n: Net, clock: Clock, address: Addr, index: u64) -> Peer waits {
     take peer
 }
 
-fn response(mut peer: Peer, stream: quic.StreamId, status: u16) waits {
+fn response(mut peer: Peer, stream: quic.StreamId, status: u16) {
     loop {
         turn(mut peer)
         for ev in peer.side.events {
@@ -435,7 +435,7 @@ fn response(mut peer: Peer, stream: quic.StreamId, status: u16) waits {
     }
 }
 
-fn wait_request(mut peer: Peer) -> quic.StreamId waits {
+fn wait_request(mut peer: Peer) -> quic.StreamId {
     let fields = get(b"/wait")
     let id = client_request(mut peer.side, fields, false)
     loop {
@@ -449,7 +449,7 @@ fn wait_request(mut peer: Peer) -> quic.StreamId waits {
     }
 }
 
-fn finish_peer(mut peer: Peer, cutoff: u64) waits {
+fn finish_peer(mut peer: Peer, cutoff: u64) {
     let mut goaways: List[u64] = list.new()
     loop {
         turn(mut peer)
@@ -479,7 +479,7 @@ fn wakes_for_an_unacked_reply_and_an_idle_sibling(
     tasks: Tasks,
     random: Random,
     reserved: Cores,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let Running(
         address,
         ready: take ready,
@@ -531,7 +531,7 @@ fn wakes_parked_members_for_packets_connections_and_shutdown(
     tasks: Tasks,
     random: Random,
     reserved: Cores,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let Running(
         address,
         ready: take ready,
@@ -590,7 +590,7 @@ fn keeps_the_owner_when_full(
     clock: Clock,
     tasks: Tasks,
     random: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let Running(
         address,
         ready: take ready,
@@ -629,7 +629,7 @@ fn drains_after_quic_retires_a_handle(
     clock: Clock,
     tasks: Tasks,
     random: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let Running(
         address,
         ready: take ready,
@@ -666,7 +666,7 @@ fn drains_an_accepted_request_after_both_goaways(
     clock: Clock,
     tasks: Tasks,
     random: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let Running(
         address,
         ready: take ready,
@@ -711,7 +711,7 @@ fn handler_failure_reports_only_kind_site_and_budget(
     clock: Clock,
     tasks: Tasks,
     random: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     for budget in [false, true] {
         let (err, take capture) = std.sim.io.start_capture_stderr(tasks, bytes 16384, 4096, None)
         let action: Action = if budget {
@@ -763,7 +763,7 @@ fn lost_member_drains_its_sibling(
     clock: Clock,
     tasks: Tasks,
     random: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let Running(
         address,
         ready: take ready,
@@ -792,7 +792,7 @@ fn deadlines_reclaim_stalled_exchanges(
     tasks: Tasks,
     random: Random,
     reserved: Cores,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     for use_cap in [true, false] {
         let mut limits = group_limits(1)
         limits.drain_ns = if use_cap {
@@ -842,7 +842,7 @@ fn startup_deadline_cancels_the_factory(
     clock: Clock,
     tasks: Tasks,
     random: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (
         take tx,
         take rx,
@@ -875,7 +875,7 @@ fn refuses_a_mismatched_signer_before_ready(
     clock: Clock,
     tasks: Tasks,
     random: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let group = result.unwrap(h3_server.bind(n, std.net.localhost(0), group_limits(2)))
     let address = h3_server.local_addr(group)
     let (take ready, take started): (Sender[()], Receiver[()]) = channel.new(1)
@@ -923,7 +923,7 @@ fn a_handler_error_ends_only_its_own_request(
     clock: Clock,
     tasks: Tasks,
     random: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let Running(
         address,
         ready: take ready,
